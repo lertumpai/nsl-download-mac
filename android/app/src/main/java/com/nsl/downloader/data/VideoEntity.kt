@@ -64,9 +64,11 @@ data class VideoEntity(
 data class DownloadRequest(
     /** Matches DownloadService.Kind. */
     val kind: String = "GENERIC",
+    /** HTTP headers; BILIBILI stores API-origin -> cookie for scoped resolution. */
     val headers: Map<String, String> = emptyMap(),
     /** Matches DownloadService.YtFormat. */
     val ytFormat: String = "MP4",
+    /** Target video height for YouTube or Bilibili. */
     val ytHeight: Int = 0,
     val mp3Bitrate: Int = 192,
     val userAgent: String = "",

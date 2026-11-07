@@ -15,6 +15,7 @@ import android.net.wifi.WifiManager
 import androidx.core.app.NotificationCompat
 import com.nsl.downloader.MainActivity
 import com.nsl.downloader.R
+import com.nsl.downloader.bilibili.BilibiliResolver
 import com.nsl.downloader.data.AppDatabase
 import com.nsl.downloader.data.DownloadProgressBus
 import com.nsl.downloader.data.DownloadQueueBus
@@ -201,6 +202,18 @@ class DownloadService : Service() {
             )
         }
 
+        fun startBilibili(context: Context, pageUrl: String, title: String, height: Int,
+            apiCookies: HashMap<String, String>) {
+            context.startDownload(Intent(context, DownloadService::class.java).apply {
+                putExtra(EXTRA_KIND, Kind.BILIBILI.name)
+                putExtra(EXTRA_URL, pageUrl)
+                putExtra(EXTRA_TITLE, title)
+                putExtra(EXTRA_YT_HEIGHT, height)
+                // For this kind the map contains API origin -> cookie, never CDN headers.
+                putExtra(EXTRA_HEADERS, apiCookies)
+            })
+        }
+
         /**
          * A YouTube download. Only the watch URL is queued — the actual stream
          * URLs are resolved inside the service right before transfer, because
@@ -275,7 +288,7 @@ class DownloadService : Service() {
         }
     }
 
-    enum class Kind { GENERIC, YOUTUBE }
+    enum class Kind { GENERIC, YOUTUBE, BILIBILI }
     enum class YtFormat { MP4, MP3 }
 
     /** A queued unit of work. (Named to stay clear of [kotlinx.coroutines.Job].) */
@@ -849,6 +862,7 @@ class DownloadService : Service() {
                 when (task.kind) {
                     Kind.GENERIC -> runGeneric(task, id, report)
                     Kind.YOUTUBE -> runYouTube(task, id, report, stage)
+                    Kind.BILIBILI -> runBilibili(task, id, report, stage)
                 }
             } catch (e: CancellationException) {
                 throw e
@@ -978,6 +992,35 @@ class DownloadService : Service() {
             mimeType = mimeForExtension(extension),
             sizeBytes = output.length()
         )
+    }
+
+    private suspend fun runBilibili(task: Task, id: Long, report: (Int, Long) -> Unit,
+        stage: (Int) -> Unit): Produced? {
+        val resolved = BilibiliResolver(client).resolve(task.url) { url ->
+            task.headers.entries.firstOrNull { (origin, _) ->
+                origin in listOf("https://api.bilibili.tv/", "https://api.bilibili.com/") && url.startsWith(origin)
+            }?.value
+        }
+        val option = resolved.sources.firstOrNull { it.height == task.ytHeight }
+            ?: resolved.sources.firstOrNull { it.height <= task.ytHeight } ?: return null
+        val dir = workDir(id)
+        val headers = mapOf("User-Agent" to BilibiliResolver.DESKTOP_AGENT, "Referer" to task.url)
+        val output = File(dir, "media.mp4")
+        val name = MediaStorage.sanitizeName(task.title.ifBlank { resolved.title })
+        if (option.audioUrl == null) {
+            if (!downloadDirect(option.videoUrl, output, headers, report)) return null
+        } else {
+            val video = File(dir, "video.mp4")
+            val audio = File(dir, "audio.m4a")
+            if (!downloadDirect(option.videoUrl, video, headers) { p, b -> report(scalePercent(p, 0, 75), b) }) return null
+            if (!downloadDirect(option.audioUrl, audio, headers) { p, b -> report(scalePercent(p, 75, 90), video.length() + b) }) return null
+            stage(92)
+            val job = currentCoroutineContext()[Job]
+            if (!Mp4Muxer.mux(video, audio, output,
+                    onProgress = { stage(scalePercent(it, 92, 98)) },
+                    checkCancelled = { job?.ensureActive() })) return null
+        }
+        return Produced(output, "$name.mp4", "video/mp4", output.length())
     }
 
     private suspend fun runYouTube(

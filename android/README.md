@@ -70,6 +70,14 @@ of any content/streaming type, and **play them back** with a gesture-driven play
 - **Downloads land in a real folder** — everything is published to
   **`Download/NSL Downloader/…`** via MediaStore (API 29+) or a direct file write below that,
   so the files are visible in the device's Files app and to every other app.
+- **Bilibili** — Bilibili pages (including `https://www.bilibili.tv/th/`) use the
+  desktop browser site so mobile app wake-up links do not replace the page.
+  Open a video and tap Download to select an available quality. Bilibili.tv videos
+  and episodes, and bilibili.com BV/av videos (including `?p=` parts), resolve
+  available AVC/AAC streams and merge video plus audio into MP4. Requests reuse
+  the site's API cookies; media requests carry the page Referer. Queued jobs and
+  retries resolve fresh stream URLs. Login, regional and membership restrictions
+  still apply; unavailable qualities are omitted.
 - **Jump-to-Library** — starting a download switches to the Library tab so it's immediately visible.
 - **Library tab** — Room-backed list with auto-generated video thumbnails (Glide), title,
   size and date.
@@ -156,7 +164,7 @@ Note this **uninstalls the app** afterwards, so reinstall before poking at the U
 
 - **SAMPLE-AES / Widevine / FairPlay DRM** streams cannot be downloaded (by design).
 - **DASH with separate audio+video tracks** isn't muxed; single-file/progressive media works.
-  (YouTube's split renditions *are* muxed — see `Mp4Muxer` — because they are known to be
+  (YouTube and Bilibili split renditions *are* muxed — see `Mp4Muxer` — because they are known to be
   AVC + AAC.)
 - **MP3 transcoding is CPU-bound and pure Java.** A long video takes a while; the progress
   bar reflects real decoder position.
@@ -176,6 +184,7 @@ Note this **uninstalls the app** afterwards, so reinstall before poking at the U
 | Entry, fullscreen host, PiP, footer | `MainActivity.kt` |
 | Browser + sniffing | `browser/BrowserFragment.kt`, `browser/VideoSniffer.kt`, `browser/BrowserScripts.kt` |
 | YouTube extraction | `youtube/YouTubeResolver.kt`, `youtube/NewPipeDownloaderImpl.kt` |
+| Bilibili extraction | `bilibili/BilibiliResolver.kt` |
 | Download service | `service/DownloadService.kt`, `service/HlsDownloader.kt` |
 | Mux / transcode | `service/Mp4Muxer.kt`, `service/Mp3Transcoder.kt`, `service/Mp3Encoder.kt` |
 | Shared storage + folders | `util/MediaStorage.kt` |

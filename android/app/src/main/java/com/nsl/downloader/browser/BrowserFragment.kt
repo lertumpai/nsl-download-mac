@@ -25,6 +25,7 @@ import androidx.fragment.app.Fragment
 import androidx.lifecycle.lifecycleScope
 import com.google.android.material.dialog.MaterialAlertDialogBuilder
 import com.nsl.downloader.R
+import com.nsl.downloader.bilibili.BilibiliResolver
 import com.nsl.downloader.data.DownloadQueueBus
 import com.nsl.downloader.databinding.FragmentBrowserBinding
 import com.nsl.downloader.service.DownloadService
@@ -59,6 +60,19 @@ class BrowserFragment : Fragment() {
 
     private inner class Tab {
         val sniffer = VideoSniffer()
+        private val mobileAgent = WebSettings.getDefaultUserAgent(requireContext()).replace("; wv", "")
+
+        fun prepareNavigation(view: WebView, url: String): Boolean {
+            val agent = if (BilibiliResolver.isBilibiliUrl(url)) BilibiliResolver.DESKTOP_AGENT else mobileAgent
+            if (view.settings.userAgentString == agent) return false
+            view.settings.userAgentString = agent
+            return true
+        }
+
+        fun loadUrl(url: String) {
+            prepareNavigation(webView, url)
+            webView.loadUrl(url)
+        }
 
         /** Whether this tab currently has a playing <video>/<audio>. */
         var isPlaying = false
@@ -88,7 +102,27 @@ class BrowserFragment : Fragment() {
                 wv.settings.offscreenPreRaster = true
             }
             wv.addJavascriptInterface(MediaBridge(), "NSLBridge")
+            CookieManager.getInstance().setAcceptThirdPartyCookies(wv, true)
             wv.webViewClient = object : WebViewClient() {
+                override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean {
+                    val url = request.url.toString()
+                    if (request.url.scheme in listOf("http", "https")) {
+                        if (request.isForMainFrame) prepareNavigation(view, url)
+                        return false
+                    }
+                    if (BilibiliResolver.isBilibiliUrl(view.url.orEmpty())) {
+                        // Mobile wake-up links must not replace the working web page
+                        // with ERR_UNKNOWN_URL_SCHEME or launch an app store.
+                        if (request.isForMainFrame && url.startsWith("intent:")) {
+                            val fallback = runCatching { Intent.parseUri(url, Intent.URI_INTENT_SCHEME)
+                                .getStringExtra("browser_fallback_url") }.getOrNull()
+                            if (fallback != null && BilibiliResolver.isBilibiliUrl(fallback)) loadUrl(fallback)
+                        }
+                        return true
+                    }
+                    return false
+                }
+
                 override fun shouldInterceptRequest(
                     view: WebView?, request: WebResourceRequest?
                 ): WebResourceResponse? {
@@ -105,6 +139,11 @@ class BrowserFragment : Fragment() {
 
                 override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
                     super.onPageStarted(view, url, favicon)
+                    if (view != null && url != null && prepareNavigation(view, url)) {
+                        view.stopLoading()
+                        view.loadUrl(url)
+                        return
+                    }
                     sniffer.clear()
                     setPlaying(false, "")
                     videoWidth = 0
@@ -595,7 +634,7 @@ class BrowserFragment : Fragment() {
         binding.webViewContainer.addView(tab.webView, params)
         tabs.add(tab)
         switchToTab(tabs.size - 1)
-        tab.webView.loadUrl(url)
+        tab.loadUrl(url)
     }
 
     private fun switchToTab(index: Int) {
@@ -706,7 +745,7 @@ class BrowserFragment : Fragment() {
         val actions = buildList<Pair<String, () -> Unit>> {
             if (link != null) {
                 add(getString(R.string.link_open_new_tab) to { addNewTabFromMenu(link) })
-                add(getString(R.string.link_open_here) to { currentWebView.loadUrl(link) })
+                add(getString(R.string.link_open_here) to { currentTab.loadUrl(link) })
                 add(getString(R.string.link_copy) to { copyToClipboard(link) })
                 add(getString(R.string.link_share) to { shareUrl(link) })
                 add(getString(R.string.link_download) to { downloadLink(link) })
@@ -753,6 +792,10 @@ class BrowserFragment : Fragment() {
 
     /** Sends a long-pressed link straight to the downloader. */
     private fun downloadLink(url: String) {
+        if (BilibiliResolver.isVideoPage(url)) {
+            showBilibiliDialog(url)
+            return
+        }
         if (YouTubeResolver.isYouTubeUrl(url)) {
             showYouTubeDialog(url, guessTitleFromUrl(url))
             return
@@ -858,7 +901,7 @@ class BrowserFragment : Fragment() {
             input.contains(".") && !input.contains(" ") -> "https://$input"
             else -> "https://www.google.com/search?q=${android.net.Uri.encode(input)}"
         }
-        currentWebView.loadUrl(url)
+        currentTab.loadUrl(url.trim())
     }
 
     /**
@@ -870,10 +913,11 @@ class BrowserFragment : Fragment() {
         val youTube = isYouTubePage()
         val vk = isVkPage()
         val movie = MovieResolver.isMoviePage(currentWebView.url.orEmpty())
-        if (count > 0 || youTube || vk || movie) {
+        val bilibili = BilibiliResolver.isVideoPage(currentWebView.url.orEmpty())
+        if (count > 0 || youTube || vk || movie || bilibili) {
             binding.fabDownload.show()
             binding.fabDownload.text =
-                if (youTube || vk || movie) getString(R.string.download) else "Download ($count)"
+                if (youTube || vk || movie || bilibili) getString(R.string.download) else "Download ($count)"
             onFooterCollapsedChanged(
                 (activity as? com.nsl.downloader.MainActivity)?.isFooterCollapsed() ?: false
             )
@@ -902,6 +946,7 @@ class BrowserFragment : Fragment() {
     private fun onDownloadTapped() {
         val url = currentWebView.url
         when {
+            url != null && BilibiliResolver.isVideoPage(url) -> showBilibiliDialog(url)
             url != null && isYouTubePage() -> showYouTubeDialog(url, youTubePageTitle(url))
             url != null && isVkPage() -> showVkDialog(url)
             url != null && MovieResolver.isMoviePage(url) -> showMovieDialog(url)
@@ -1235,6 +1280,42 @@ class BrowserFragment : Fragment() {
     }
 
     // ------------------------------------------------------ sniffed videos
+
+    private var bilibiliResolveJob: Job? = null
+
+    private fun showBilibiliDialog(pageUrl: String) {
+        if (bilibiliResolveJob?.isActive == true) return
+        val tab = currentTab
+        val title = currentWebView.title.orEmpty().substringBefore(" - Bili").ifBlank { "Bilibili video" }
+        // Read only cookies for Bilibili API origins. CDN downloads use Referer/UA,
+        // never the account's cookies on an unrelated media host.
+        val cookies = listOf("https://api.bilibili.tv/", "https://api.bilibili.com/")
+            .associateWith { CookieManager.getInstance().getCookie(it).orEmpty() }
+        Toast.makeText(requireContext(), "Reading Bilibili qualities…", Toast.LENGTH_SHORT).show()
+        bilibiliResolveJob = viewLifecycleOwner.lifecycleScope.launch {
+            val result = withContext(Dispatchers.IO) {
+                runCatching { BilibiliResolver(probeClient).resolve(pageUrl) { url ->
+                    cookies.entries.firstOrNull { url.startsWith(it.key) }?.value
+                } }
+            }
+            if (!isAdded || currentTab !== tab) return@launch
+            val resolved = result.getOrNull()
+            if (resolved == null || resolved.sources.isEmpty()) {
+                Toast.makeText(requireContext(), result.exceptionOrNull()?.message
+                    ?: "No downloadable Bilibili video with audio is available. Sign in or try another video.", Toast.LENGTH_LONG).show()
+                return@launch
+            }
+            MaterialAlertDialogBuilder(requireContext())
+                .setTitle("Bilibili · Select quality")
+                .setItems(resolved.sources.map { "${it.label} · MP4 with audio" }.toTypedArray()) { _, which ->
+                    DownloadService.startBilibili(requireContext(), pageUrl,
+                        resolved.title.ifBlank { title }, resolved.sources[which].height, HashMap(cookies))
+                    toast(R.string.download_started)
+                    (activity as? com.nsl.downloader.MainActivity)?.showLibrary()
+                }
+                .setNegativeButton(android.R.string.cancel, null).show()
+        }
+    }
 
     private var movieResolveJob: Job? = null
 
