@@ -58,20 +58,38 @@ class BrowserFragment : Fragment() {
     private val probeClient by lazy { OkHttpClient() }
     private val prefs by lazy { Prefs(requireContext()) }
 
-    private inner class Tab {
+    private inner class Tab(val opener: Tab? = null) {
         val sniffer = VideoSniffer()
         private val mobileAgent = WebSettings.getDefaultUserAgent(requireContext()).replace("; wv", "")
+        // Keep a desktop site's popup in the same mode through its sign-in
+        // redirects; changing UA midway can restart a form submission.
+        private val inheritedDesktopAgent = opener?.webView?.settings?.userAgentString
+            ?.takeIf { it == BilibiliResolver.DESKTOP_AGENT }
 
-        fun prepareNavigation(view: WebView, url: String): Boolean {
-            val agent = if (BilibiliResolver.isBilibiliUrl(url)) BilibiliResolver.DESKTOP_AGENT else mobileAgent
-            if (view.settings.userAgentString == agent) return false
+        private fun userAgentFor(url: String) =
+            inheritedDesktopAgent ?: if (BilibiliResolver.isBilibiliUrl(url)) BilibiliResolver.DESKTOP_AGENT else mobileAgent
+
+        fun prepareNavigation(view: WebView, url: String) {
+            val agent = userAgentFor(url)
+            if (view.settings.userAgentString == agent) return
             view.settings.userAgentString = agent
-            return true
         }
 
         fun loadUrl(url: String) {
+            // Changing the UA during a load can restart the previous request.
+            // Stop it before selecting the identity for the new destination.
+            webView.stopLoading()
             prepareNavigation(webView, url)
             webView.loadUrl(url)
+        }
+
+        fun goBackOrForward(steps: Int) {
+            if (!webView.canGoBackOrForward(steps)) return
+            val history = webView.copyBackForwardList()
+            val destination = history.getItemAtIndex(history.currentIndex + steps).url
+            webView.stopLoading()
+            prepareNavigation(webView, destination)
+            webView.goBackOrForward(steps)
         }
 
         /** Whether this tab currently has a playing <video>/<audio>. */
@@ -94,7 +112,7 @@ class BrowserFragment : Fragment() {
                 builtInZoomControls = true
                 displayZoomControls = false
                 setSupportMultipleWindows(true)
-                userAgentString = wv.settings.userAgentString.replace("; wv", "")
+                userAgentString = inheritedDesktopAgent ?: mobileAgent
             }
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
                 // Keeps the offscreen/backgrounded WebView rasterising instead of
@@ -107,7 +125,13 @@ class BrowserFragment : Fragment() {
                 override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean {
                     val url = request.url.toString()
                     if (request.url.scheme in listOf("http", "https")) {
-                        if (request.isForMainFrame) prepareNavigation(view, url)
+                        if (request.isForMainFrame && view.settings.userAgentString != userAgentFor(url)) {
+                            // A UA change inside this callback restarts the source
+                            // document (e.g. Google results). Cancel that navigation
+                            // and explicitly load the requested destination instead.
+                            loadUrl(url)
+                            return true
+                        }
                         return false
                     }
                     if (BilibiliResolver.isBilibiliUrl(view.url.orEmpty())) {
@@ -139,11 +163,9 @@ class BrowserFragment : Fragment() {
 
                 override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
                     super.onPageStarted(view, url, favicon)
-                    if (view != null && url != null && prepareNavigation(view, url)) {
-                        view.stopLoading()
-                        view.loadUrl(url)
-                        return
-                    }
+                    // Notifications for a cancelled page may already be queued.
+                    // Never change the UA or navigate here: an old home-page
+                    // callback would cancel Bilibili and reopen the home page.
                     sniffer.clear()
                     setPlaying(false, "")
                     videoWidth = 0
@@ -218,18 +240,23 @@ class BrowserFragment : Fragment() {
                     isUserGesture: Boolean, resultMsg: Message?
                 ): Boolean {
                     if (!isUserGesture || resultMsg == null) return false
-                    val popupWebView = WebView(requireContext())
-                    popupWebView.webViewClient = object : WebViewClient() {
-                        override fun onPageStarted(v: WebView?, url: String?, fav: Bitmap?) {
-                            url?.let {
-                                popupWebView.destroy()
-                                addNewTab(it)
-                            }
-                        }
-                    }
-                    (resultMsg.obj as? WebView.WebViewTransport)?.webView = popupWebView
+                    val transport = resultMsg.obj as? WebView.WebViewTransport ?: return false
+                    // Chromium must keep this exact WebView: replacing it on
+                    // first navigation loses window.opener, POST data and even
+                    // about:blank windows populated by the sign-in script.
+                    val popup = Tab(opener = this@Tab)
+                    attachTab(popup)
+                    transport.webView = popup.webView
                     resultMsg.sendToTarget()
                     return true
+                }
+
+                override fun onCloseWindow(window: WebView?) {
+                    if (window !== wv || opener == null) return
+                    val index = tabs.indexOf(this@Tab)
+                    if (index < 0) return
+                    if (tabs.size == 1) addNewTab()
+                    closeTab(index)
                 }
             }
             wv.setOnLongClickListener { showLongPressMenu(wv) }
@@ -628,13 +655,18 @@ class BrowserFragment : Fragment() {
 
     private fun addNewTab(url: String = "https://www.google.com") {
         val tab = Tab()
+        attachTab(tab)
+        tab.loadUrl(url)
+    }
+
+    /** Attach popup WebViews without loading a document before WebViewTransport. */
+    private fun attachTab(tab: Tab) {
         val params = FrameLayout.LayoutParams(
             FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT
         )
         binding.webViewContainer.addView(tab.webView, params)
         tabs.add(tab)
         switchToTab(tabs.size - 1)
-        tab.loadUrl(url)
     }
 
     private fun switchToTab(index: Int) {
@@ -647,12 +679,14 @@ class BrowserFragment : Fragment() {
     }
 
     private fun closeTab(index: Int) {
-        if (tabs.size <= 1) return
+        if (tabs.size <= 1 || index !in tabs.indices) return
+        val selected = currentTab
         val tab = tabs.removeAt(index)
         tab.setPlaying(false, "")
         binding.webViewContainer.removeView(tab.webView)
         tab.webView.destroy()
-        val newIndex = if (index >= tabs.size) tabs.size - 1 else index
+        val returnTo = if (selected === tab) tab.opener else selected
+        val newIndex = tabs.indexOf(returnTo).takeIf { it >= 0 } ?: index.coerceAtMost(tabs.lastIndex)
         switchToTab(newIndex)
     }
 
@@ -684,10 +718,10 @@ class BrowserFragment : Fragment() {
         }
         binding.btnMenu.setOnClickListener { showMenu(it) }
         binding.btnBack.setOnClickListener {
-            if (currentWebView.canGoBack()) currentWebView.goBack()
+            currentTab.goBackOrForward(-1)
         }
         binding.btnForward.setOnClickListener {
-            if (currentWebView.canGoForward()) currentWebView.goForward()
+            currentTab.goBackOrForward(1)
         }
         binding.btnReload.setOnClickListener { currentWebView.reload() }
         binding.btnNewTab.setOnClickListener { addNewTab() }
@@ -1499,7 +1533,7 @@ class BrowserFragment : Fragment() {
 
     fun onBackPressed(): Boolean {
         return if (currentWebView.canGoBack()) {
-            currentWebView.goBack()
+            currentTab.goBackOrForward(-1)
             true
         } else false
     }

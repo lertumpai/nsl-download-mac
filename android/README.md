@@ -133,9 +133,9 @@ cd android
 # Install on a running emulator/device
 adb install -r app/build/outputs/apk/debug/app-debug.apk
 
-# Release APK (unsigned; sign with your keystore for Play / sideloading)
+# Signed release APK
 ./gradlew :app:assembleRelease
-# -> app/build/outputs/apk/release/app-release-unsigned.apk
+# -> app/build/outputs/apk/release/app-release.apk
 ```
 
 ### Run on an emulator
@@ -159,6 +159,21 @@ show the extractor still works against today's YouTube, which no offline fixture
 ```
 
 Note this **uninstalls the app** afterwards, so reinstall before poking at the UI by hand.
+
+To verify Bilibili against the signed release build on a test emulator:
+
+```bash
+./gradlew :app:connectedReleaseAndroidTest -PnslTestBuildType=release \
+  -Pandroid.testInstrumentationRunnerArguments.class=com.nsl.downloader.BilibiliNavigationTest,com.nsl.downloader.BilibiliPipelineTest \
+  -Pandroid.testInstrumentationRunnerArguments.bilibiliLive=true
+```
+
+This covers opening a Bilibili link from a Google search document, startup navigation,
+Back/Forward, and a complete download of video `4800868529085440` at the highest available
+quality. It checks the full duration and decodes audio/video in the offline player at
+the start, middle, and end. Use `bilibiliPage` to override the URL or `bilibiliQuality=lowest`
+to reduce transfer size (both are instrumentation runner arguments). Progress and final
+file details are recorded under `BilibiliLiveTest` in the instrumented-test logs.
 
 ## Notes & limitations
 

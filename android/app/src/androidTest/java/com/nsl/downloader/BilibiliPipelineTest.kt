@@ -1,11 +1,13 @@
 package com.nsl.downloader
 
 import android.Manifest
+import android.content.Intent
 import android.graphics.Bitmap
 import android.media.MediaExtractor
 import android.media.MediaFormat
 import android.media.MediaMetadataRetriever
 import android.os.Build
+import android.util.Log
 import android.view.View
 import android.view.ViewGroup
 import android.view.accessibility.AccessibilityNodeInfo
@@ -15,9 +17,13 @@ import android.widget.EditText
 import androidx.test.core.app.ActivityScenario
 import androidx.test.platform.app.InstrumentationRegistry
 import androidx.test.rule.GrantPermissionRule
+import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.ui.PlayerView
 import com.nsl.downloader.bilibili.BilibiliResolver
 import com.nsl.downloader.data.AppDatabase
 import com.nsl.downloader.data.DownloadStatus
+import com.nsl.downloader.data.DownloadProgressBus
+import com.nsl.downloader.player.PlayerActivity
 import com.nsl.downloader.util.MediaStorage
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.runBlocking
@@ -69,20 +75,38 @@ class BilibiliPipelineTest {
             assertTrue(js("navigator.userAgent").contains("X11"))
             waitFor { js("document.querySelectorAll('a[href]').length").toIntOrNull()?.let { it > 5 } == true }
             assertFalse(js("document.body.innerText").contains("ERR_"))
-            navigate(args.getString("bilibiliPage") ?: "https://www.bilibili.tv/th/video/2046428980")
+            val pageUrl = args.getString("bilibiliPage")
+                ?: "https://www.bilibili.tv/th/video/4800868529085440?bstar_from=bstar-web.ugc-video-detail.playlist.all"
+            navigate("https://www.google.com/search?q=bilibili")
+            waitFor { js("location.href.includes('/search?') && document.readyState === 'complete'") == "true" }
+            // A link click must exercise WebViewClient navigation, not loadUrl.
+            // Keep the target deterministic instead of depending on search rank.
+            val quotedUrl = com.google.gson.Gson().toJson(pageUrl)
+            js("(function(){var a=document.createElement('a');a.href=$quotedUrl;document.body.appendChild(a);a.click();})()")
             waitFor { js("document.readyState") == "\"complete\"" && js("location.href").contains("/video/") }
+            waitFor { js("!!document.querySelector('video') && document.querySelector('video').currentTime > 1") == "true" }
+            val expectedDurationMs = (js("document.querySelector('video').duration").toDouble() * 1000).toLong()
+            Log.i("BilibiliLiveTest", "Opened from Google and played: $pageUrl; durationMs=$expectedDurationMs")
             scenario.onActivity { it.findViewById<View>(R.id.fabDownload).performClick() }
             val automation = instrumentation.uiAutomation
             waitFor { automation.rootInActiveWindow?.findAccessibilityNodeInfosByText("MP4 with audio")?.isNotEmpty() == true }
             val choices = automation.rootInActiveWindow.findAccessibilityNodeInfosByText("MP4 with audio")
-            var choice: AccessibilityNodeInfo? = choices.last()
+            var choice: AccessibilityNodeInfo? = if (args.getString("bilibiliQuality") == "lowest") choices.last() else choices.first()
+            val quality = choice?.text.toString()
             while (choice != null && !choice.isClickable) choice = choice.parent
-            assertTrue("Select lowest available quality", choice?.performAction(AccessibilityNodeInfo.ACTION_CLICK) == true)
-            val row = withTimeout(300000) {
+            assertTrue("Select $quality", choice?.performAction(AccessibilityNodeInfo.ACTION_CLICK) == true)
+            Log.i("BilibiliLiveTest", "Selected $quality")
+            val row = withTimeout(900000) {
                 var found = dao.observeAllOnce().firstOrNull { it.id !in oldIds }
+                var lastPercent = -1
                 while (found == null || found.status !in listOf(DownloadStatus.COMPLETED, DownloadStatus.FAILED)) {
                     delay(1000)
                     found = dao.observeAllOnce().firstOrNull { it.id !in oldIds }
+                    val percent = found?.let { DownloadProgressBus.state.value[it.id]?.percent } ?: -1
+                    if (percent != lastPercent) {
+                        Log.i("BilibiliLiveTest", "Download ${found?.id}: ${found?.status} $percent%")
+                        lastPercent = percent
+                    }
                 }
                 found
             }
@@ -99,11 +123,56 @@ class BilibiliPipelineTest {
             val retriever = MediaMetadataRetriever()
             try {
                 MediaStorage.applyDataSource(retriever, context, row.localPath)
-                assertTrue(retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)!!.toLong() > 5000)
-                assertNotNull("Decoded downloaded video frame", retriever.getFrameAtTime(2_000_000))
+                val durationMs = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)!!.toLong()
+                assertTrue("Full video duration: $durationMs vs $expectedDurationMs",
+                    kotlin.math.abs(durationMs - expectedDurationMs) < 2000)
+                for (timeMs in listOf(2000L, durationMs / 2, durationMs - 10_000)) {
+                    val frame = retriever.getFrameAtTime(timeMs * 1000)
+                    assertNotNull("Decoded downloaded frame at $timeMs ms", frame)
+                    frame?.recycle()
+                }
             } finally { retriever.release() }
+            // Exercise the actual offline player, including audio decoding and
+            // seeking near the end of this almost three-hour video.
+            ActivityScenario.launch<PlayerActivity>(Intent(context, PlayerActivity::class.java)
+                .putExtra(PlayerActivity.EXTRA_PATH, row.localPath)
+                .putExtra(PlayerActivity.EXTRA_ID, row.id)).use { playerScenario ->
+                waitFor(30_000) {
+                    var ready = false
+                    playerScenario.onActivity {
+                        ready = it.findViewById<PlayerView>(R.id.playerView).player != null
+                    }
+                    ready
+                }
+                for (targetMs in listOf(0L, expectedDurationMs / 2, expectedDurationMs - 10_000)) {
+                    var beforeVideo = 0
+                    var beforeAudio = 0
+                    playerScenario.onActivity { activity ->
+                        val player = activity.findViewById<PlayerView>(R.id.playerView).player as ExoPlayer
+                        beforeVideo = player.videoDecoderCounters?.renderedOutputBufferCount ?: 0
+                        beforeAudio = player.audioDecoderCounters?.renderedOutputBufferCount ?: 0
+                        player.seekTo(targetMs)
+                        player.play()
+                    }
+                    waitFor(30_000) {
+                        var passed = false
+                        playerScenario.onActivity { activity ->
+                            val player = activity.findViewById<PlayerView>(R.id.playerView).player as ExoPlayer
+                            player.playerError?.let { throw AssertionError("Offline playback failed", it) }
+                            player.videoDecoderCounters?.ensureUpdated()
+                            player.audioDecoderCounters?.ensureUpdated()
+                            passed = player.currentPosition > targetMs + 1000 &&
+                                (player.videoDecoderCounters?.renderedOutputBufferCount ?: 0) > beforeVideo + 10 &&
+                                (player.audioDecoderCounters?.renderedOutputBufferCount ?: 0) > beforeAudio + 10
+                        }
+                        passed
+                    }
+                }
+            }
+            val evidence = "PASS: $pageUrl\n$quality; ${row.fileSizeBytes} bytes; ${expectedDurationMs} ms\n${row.localPath}\nGoogle link; complete download; audio/video decoded at start, middle and end"
+            Log.i("BilibiliLiveTest", evidence)
             File(context.getExternalFilesDir(null), "bilibili-verified.txt").writeText(
-                "Thai homepage loaded; desktop UA; quality picker; download completed; video + audio; decoded frame\n${row.localPath}\n${row.fileSizeBytes} bytes\n")
+                evidence)
             automation.takeScreenshot()?.let { bitmap ->
                 File(context.getExternalFilesDir(null), "bilibili-library.png").outputStream().use { bitmap.compress(Bitmap.CompressFormat.PNG, 100, it) }
                 bitmap.recycle()
