@@ -96,6 +96,8 @@ of any content/streaming type, and **play them back** with a gesture-driven play
 - **Fullscreen video** — pages that call `requestFullscreen()` (YouTube included) are hosted
   above the entire UI via `onShowCustomView`, covering the tab bar and the system bars. Back
   exits.
+- **Keep screen awake** — inline and fullscreen browser videos and the downloaded-video
+  player prevent automatic screen sleep while playing or buffering.
 - **Leaving the app** — one exclusive choice under the ⋮ menu, because background audio and
   Picture-in-Picture both claim the same media pipeline:
   - **Pause playback**

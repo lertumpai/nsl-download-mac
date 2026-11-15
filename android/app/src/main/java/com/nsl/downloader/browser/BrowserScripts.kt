@@ -22,14 +22,24 @@ object BrowserScripts {
       window.__nslMedia = true;
 
       var last = null;
+      var lastVideoPlaying = null;
       var lastAspect = '';
       function report() {
         var playing = false;
+        var videoPlaying = false;
         var media = document.querySelectorAll('video, audio');
         var active = null;
         for (var i = 0; i < media.length; i++) {
           var m = media[i];
-          if (!m.paused && !m.ended && m.readyState > 2) { playing = true; active = m; break; }
+          if (!m.paused && !m.ended && !m.error) {
+            // Keep the display awake through buffering as well as playback.
+            if (m.tagName === 'VIDEO') videoPlaying = true;
+            if (m.readyState > 2) { playing = true; if (!active) active = m; }
+          }
+        }
+        if (videoPlaying !== lastVideoPlaying) {
+          lastVideoPlaying = videoPlaying;
+          try { NSLBridge.onVideoPlaybackState(videoPlaying); } catch (e) {}
         }
         // The intrinsic size decides the shape of the floating window, so it is
         // reported on every tick: a quality switch or a jump from a normal clip
@@ -46,11 +56,12 @@ object BrowserScripts {
         last = playing;
         try { NSLBridge.onMediaState(playing, document.title || location.hostname); } catch (e) {}
       }
-      ['play', 'playing', 'pause', 'ended', 'emptied', 'abort',
+      ['play', 'playing', 'pause', 'ended', 'emptied', 'abort', 'error',
        'loadedmetadata', 'resize'].forEach(function (type) {
         document.addEventListener(type, function () { setTimeout(report, 150); }, true);
       });
       setInterval(report, 2000);
+      report();
     })();
     """.trimIndent()
 

@@ -110,6 +110,12 @@ class PlayerActivity : AppCompatActivity() {
             exo.prepare()
             exo.playWhenReady = resumePlayback && lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)
             exo.addListener(object : Player.Listener {
+                override fun onEvents(player: Player, events: Player.Events) {
+                    binding.playerView.keepScreenOn = player.playWhenReady &&
+                        (player.playbackState == Player.STATE_BUFFERING ||
+                            player.playbackState == Player.STATE_READY)
+                }
+
                 override fun onPlayerError(error: PlaybackException) {
                     android.util.Log.e("NSLPlayer", "Playback failed: ${error.errorCodeName}", error)
                     binding.playerView.setCustomErrorMessage("Unable to play this file (${error.errorCodeName}).")
@@ -320,6 +326,7 @@ class PlayerActivity : AppCompatActivity() {
     override fun onDestroy() {
         super.onDestroy()
         thumbnailJob?.cancel()
+        binding.playerView.keepScreenOn = false
         player?.release()
         player = null
         privateRepairCopy?.delete()

@@ -168,6 +168,7 @@ class BrowserFragment : Fragment() {
                     // callback would cancel Bilibili and reopen the home page.
                     sniffer.clear()
                     setPlaying(false, "")
+                    view?.keepScreenOn = false
                     videoWidth = 0
                     videoHeight = 0
                     injectBackgroundScript(view)
@@ -325,6 +326,13 @@ class BrowserFragment : Fragment() {
 
         /** Bridge exposed to page JS as `NSLBridge`. */
         inner class MediaBridge {
+            @android.webkit.JavascriptInterface
+            fun onVideoPlaybackState(playing: Boolean) {
+                webView.post {
+                    if (_binding != null && this@Tab in tabs) webView.keepScreenOn = playing
+                }
+            }
+
             @android.webkit.JavascriptInterface
             fun onMediaState(playing: Boolean, title: String?) {
                 webView.post { setPlaying(playing, title.orEmpty()) }
@@ -1547,6 +1555,7 @@ class BrowserFragment : Fragment() {
             context?.let { PlaybackService.stop(it) }
         }
         tabs.forEach {
+            it.webView.keepScreenOn = false
             binding.webViewContainer.removeView(it.webView)
             it.webView.destroy()
         }
