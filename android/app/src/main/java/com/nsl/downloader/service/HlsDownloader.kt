@@ -12,8 +12,9 @@ import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
+import okhttp3.HttpUrl.Companion.toHttpUrl
+import okhttp3.Response
 import okhttp3.OkHttpClient
-import okhttp3.Request
 import java.io.File
 import java.io.IOException
 import java.io.FileOutputStream
@@ -36,13 +37,17 @@ import javax.crypto.spec.SecretKeySpec
  *
  * Does not handle SAMPLE-AES (FairPlay/Widevine) DRM.
  */
-class HlsDownloader(private val client: OkHttpClient) {
+class HlsDownloader internal constructor(private val client: OkHttpClient, private val hosts: HlsHostPolicy) {
+    constructor(client: OkHttpClient) : this(client, HlsHostPolicy())
 
-    private val segmentFetcher = HlsSegmentFetcher(client)
+    internal fun session(entryUrl: String, browserCookies: (String) -> String? = { null }) = HlsDownloader(
+        client.newBuilder().addNetworkInterceptor(HlsSession(entryUrl.toHttpUrl(), browserCookies)).build(), hosts)
+
+    private val segmentFetcher = HlsSegmentFetcher(client, hosts)
 
     companion object {
         /** Max segments fetched concurrently. */
-        private const val PARALLELISM = 6
+        private const val PARALLELISM = 12
         private const val LOOKAHEAD = PARALLELISM * 2
         private const val BUFFER_SIZE = 1 shl 16 // 64 KB
     }
@@ -64,9 +69,13 @@ class HlsDownloader(private val client: OkHttpClient) {
      * height desc). If it is already a media playlist (single quality), returns a
      * single variant pointing at it with height 0 (unknown).
      */
-    fun listVariants(playlistUrl: String, headers: Map<String, String>): List<Variant> {
-        val text = fetchText(playlistUrl, headers)
-            ?: return listOf(Variant(playlistUrl, 0, 0, 0))
+    suspend fun listVariants(playlistUrl: String, headers: Map<String, String>): List<Variant> =
+        variants(loadPlaylist(playlistUrl, headers))
+
+    internal data class Playlist(val url: String, val text: String)
+
+    internal fun variants(playlist: Playlist): List<Variant> {
+        val (playlistUrl, text) = playlist
         if (!text.contains("#EXT-X-STREAM-INF")) {
             // Already a media playlist — single quality.
             return listOf(Variant(playlistUrl, 0, 0, 0))
@@ -121,13 +130,20 @@ class HlsDownloader(private val client: OkHttpClient) {
         output: File,
         headers: Map<String, String>,
         onProgress: (Int, Long) -> Unit
-    ): Boolean = coroutineScope {
-        // mediaUrl may still be a master (if caller passed the raw URL); resolve it.
-        val resolved = if (isMaster(mediaUrl, headers)) {
-            listVariants(mediaUrl, headers).firstOrNull()?.url ?: mediaUrl
-        } else mediaUrl
+    ): Boolean = download(loadPlaylist(mediaUrl, headers), output, headers, onProgress)
 
-        val segments = parseMediaPlaylist(resolved, headers)
+    internal suspend fun download(
+        playlist: Playlist,
+        output: File,
+        headers: Map<String, String>,
+        onProgress: (Int, Long) -> Unit
+    ): Boolean = coroutineScope {
+        val media = if (playlist.text.contains("#EXT-X-STREAM-INF:")) {
+            val variant = variants(playlist).first()
+            if (variant.url == playlist.url) return@coroutineScope false
+            loadPlaylist(variant.url, headers)
+        } else playlist
+        val segments = parseMediaPlaylist(media, headers)
             ?: return@coroutineScope false
         if (segments.isEmpty()) return@coroutineScope false
 
@@ -167,11 +183,12 @@ class HlsDownloader(private val client: OkHttpClient) {
         }
         try {
             fillWindow()
+            val copyBuffer = ByteArray(BUFFER_SIZE)
             FileOutputStream(output, done > 0).buffered(BUFFER_SIZE).use { out ->
                 while (pending.isNotEmpty()) {
                     val file = pending.first().await() ?: return@coroutineScope false
                     pending.removeFirst()
-                    written += appendSegment(file, segments[done], out)
+                    written += appendSegment(file, segments[done], out, copyBuffer)
                     file.delete()
                     done++
                     // Record only a flushed, contiguous prefix. Out-of-order
@@ -229,32 +246,41 @@ class HlsDownloader(private val client: OkHttpClient) {
         return Resumed(state.segments, state.bytes)
     }
 
-    private fun isMaster(url: String, headers: Map<String, String>): Boolean {
-        val text = fetchText(url, headers) ?: return false
-        return text.contains("#EXT-X-STREAM-INF")
+    internal suspend fun loadPlaylist(url: String, headers: Map<String, String>): Playlist =
+        readResource(url, headers, "Playlist") { response ->
+            val text = response.body?.string().orEmpty().trimStart('\uFEFF', ' ', '\t', '\r', '\n')
+            if (!text.startsWith("#EXTM3U")) throw HlsFailure("Server returned an invalid playlist")
+            Playlist(response.request.url.toString(), text)
+        }
+
+    private suspend fun <T> readResource(
+        url: String, headers: Map<String, String>, label: String, read: (Response) -> T
+    ): T {
+        val request = hlsRequest(url, headers)
+        var attempt = 0
+        while (true) {
+            try {
+                return hosts.transfer(request.url.host) {
+                    useCall(client.newCall(request)) { response ->
+                        if (!response.isSuccessful) {
+                            val busy = response.code == 429 || response.code == 503
+                            if (busy) hosts.backoffForResponse(request.url.host, response, attempt)
+                            throw HlsFailure("$label HTTP ${response.code}", retryAfterBackoff = busy, status = response.code)
+                        }
+                        read(response)
+                    }
+                }
+            } catch (e: HlsFailure) {
+                if (!e.retryAfterBackoff || ++attempt == 3) throw e
+            }
+        }
     }
 
-    private fun buildRequest(url: String, headers: Map<String, String>): Request {
-        val b = Request.Builder().url(url)
-        headers.forEach { (k, v) -> if (v.isNotBlank()) b.header(k, v) }
-        return b.build()
-    }
+    private suspend fun fetchBytes(url: String, headers: Map<String, String>): ByteArray? =
+        readResource(url, headers, "Key") { it.body?.bytes() }
 
-    private fun fetchText(url: String, headers: Map<String, String>): String? = runCatching {
-        client.newCall(buildRequest(url, headers)).execute().use { r ->
-            if (!r.isSuccessful) null else r.body?.string()
-        }
-    }.getOrNull()
-
-    private fun fetchBytes(url: String, headers: Map<String, String>): ByteArray? = runCatching {
-        client.newCall(buildRequest(url, headers)).execute().use { r ->
-            if (!r.isSuccessful) null else r.body?.bytes()
-        }
-    }.getOrNull()
-
-    private fun parseMediaPlaylist(mediaUrl: String, headers: Map<String, String>): List<Segment>? {
-        val text = fetchText(mediaUrl, headers) ?: return null
-        if (!text.trimStart().startsWith("#EXTM3U")) return null
+    private suspend fun parseMediaPlaylist(playlist: Playlist, headers: Map<String, String>): List<Segment>? {
+        val (mediaUrl, text) = playlist
         // This downloader writes TS/ADTS. Refuse unsupported layouts rather than
         // publishing initialization-free fMP4 or encrypted bytes as a finished movie.
         if (text.contains("#EXT-X-MAP") || text.contains("#EXT-X-BYTERANGE")) return null
@@ -303,33 +329,33 @@ class HlsDownloader(private val client: OkHttpClient) {
         return segments
     }
 
-    private suspend fun appendSegment(file: File, segment: Segment, out: OutputStream): Long {
+    private suspend fun appendSegment(file: File, segment: Segment, out: OutputStream, buffer: ByteArray): Long {
         val decoded = if (segment.key != null) {
             File(file.parentFile, "${file.name}.decoded").also {
                 decryptAes128(file, it, segment.key, segment.iv, segment.seq)
             }
         } else file
         try {
-            return decoded.inputStream().buffered(BUFFER_SIZE).use { input ->
-                // unwrapSegment only inspects PNG chunks starting below 64 KB,
-                // each at most 64 KB, followed by three TS sync bytes.
-                val prefix = ByteArray(minOf(decoded.length(), 128L * 1024 + 400).toInt())
-                var size = 0
-                while (size < prefix.size) {
-                    val count = input.read(prefix, size, prefix.size - size)
-                    if (count < 0) throw IOException("Incomplete staged segment")
-                    size += count
+            return decoded.inputStream().use { input ->
+                var count = input.read(buffer)
+                if (count <= 0) throw IOException("Empty staged segment")
+                var skipped = 0
+                if (buffer[0] == 0x89.toByte()) {
+                    // Only a possible PNG wrapper needs the larger lookahead.
+                    val prefix = ByteArray(minOf(decoded.length(), 128L * 1024 + 400).toInt())
+                    buffer.copyInto(prefix, endIndex = count)
+                    java.io.DataInputStream(input).readFully(prefix, count, prefix.size - count)
+                    val payload = unwrapSegment(prefix)
+                    skipped = prefix.size - payload.size
+                    out.write(payload)
+                    count = input.read(buffer)
                 }
-                val unwrapped = unwrapSegment(prefix)
-                out.write(unwrapped)
-                val buffer = ByteArray(BUFFER_SIZE)
-                while (true) {
+                while (count >= 0) {
                     currentCoroutineContext().ensureActive()
-                    val count = input.read(buffer)
-                    if (count < 0) break
                     out.write(buffer, 0, count)
+                    count = input.read(buffer)
                 }
-                decoded.length() - (prefix.size - unwrapped.size)
+                decoded.length() - skipped
             }
         } finally {
             if (decoded != file) decoded.delete()

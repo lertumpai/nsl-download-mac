@@ -48,14 +48,18 @@ interface VideoDao {
     @Query("UPDATE videos SET status = 'PAUSED' WHERE id = :id AND status IN ('DOWNLOADING', 'PENDING')")
     suspend fun pause(id: Long): Int
 
-    @Query("UPDATE videos SET status = 'PENDING' WHERE id = :id AND status IN ('PAUSED', 'FAILED')")
+    @Query("UPDATE videos SET status = 'PENDING', failureReason = NULL WHERE id = :id AND status IN ('PAUSED', 'FAILED')")
     suspend fun queueResume(id: Long): Int
+
+    @Query("UPDATE videos SET status = 'PENDING', failureReason = NULL, req_headers = :headers, " +
+        "req_pageUrl = :pageUrl, req_masterUrl = :masterUrl WHERE id = :id AND status = 'FAILED'")
+    suspend fun queueFreshRequest(id: Long, headers: Map<String, String>, pageUrl: String?, masterUrl: String?): Int
 
     @Query("UPDATE videos SET status = 'DOWNLOADING' WHERE id = :id AND status = 'PENDING'")
     suspend fun startDownload(id: Long): Int
 
-    @Query("UPDATE videos SET status = 'FAILED' WHERE id = :id AND status = 'DOWNLOADING'")
-    suspend fun failActive(id: Long): Int
+    @Query("UPDATE videos SET status = 'FAILED', failureReason = :reason WHERE id = :id AND status = 'DOWNLOADING'")
+    suspend fun failActive(id: Long, reason: String?): Int
 
     /** Used when a folder is deleted: its videos fall back to the library root. */
     @Query("UPDATE videos SET folderId = NULL WHERE folderId = :folderId")

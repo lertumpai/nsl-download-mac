@@ -49,6 +49,8 @@ class DownloadService : Service() {
         const val EXTRA_BATCH_ID = "batch_id"
         const val EXTRA_URL = "url"
         const val EXTRA_TITLE = "title"
+        private const val EXTRA_PAGE_URL = "web_page_url"
+        private const val EXTRA_MASTER_URL = "hls_master_url"
         const val EXTRA_HEADERS = "headers"
         const val EXTRA_KIND = "kind"
         const val EXTRA_YT_FORMAT = "yt_format"
@@ -189,7 +191,10 @@ class DownloadService : Service() {
             title: String,
             headers: HashMap<String, String> = HashMap(),
             folderId: Long? = null,
-            folderName: String? = null
+            folderName: String? = null,
+            pageUrl: String? = null,
+            masterUrl: String? = null,
+            recoverId: Long? = null
         ) {
             context.startDownload(
                 Intent(context, DownloadService::class.java).apply {
@@ -197,6 +202,9 @@ class DownloadService : Service() {
                     putExtra(EXTRA_URL, url)
                     putExtra(EXTRA_TITLE, title)
                     putExtra(EXTRA_HEADERS, headers)
+                    putExtra(EXTRA_PAGE_URL, pageUrl)
+                    putExtra(EXTRA_MASTER_URL, masterUrl)
+                    recoverId?.let { putExtra(EXTRA_VIDEO_ID, it) }
                     putFolder(folderId, folderName)
                 }
             )
@@ -310,7 +318,9 @@ class DownloadService : Service() {
          * and set when resuming a row that failed earlier, which is also what
          * ties the attempt to the partial files already on disk.
          */
-        val videoId: Long? = null
+        val videoId: Long? = null,
+        val pageUrl: String? = null,
+        val masterUrl: String? = null
     )
 
     private val prefs by lazy { com.nsl.downloader.util.Prefs(this) }
@@ -326,7 +336,7 @@ class DownloadService : Service() {
     private val client = OkHttpClient.Builder()
         // Dispatcher limits govern asynchronous calls; our blocking calls are
         // bounded by the download workers. Retain enough idle sockets for ten
-        // six-worker downloads to reuse connections between chunks.
+        // concurrent downloads to reuse connections between chunks.
         .dispatcher(Dispatcher().apply {
             maxRequests = 128
             maxRequestsPerHost = 32
@@ -458,6 +468,8 @@ class DownloadService : Service() {
                 ytHeight = intent.getIntExtra(EXTRA_YT_HEIGHT, 0),
                 mp3Bitrate = intent.getIntExtra(EXTRA_MP3_BITRATE, 192),
                 userAgent = intent.getStringExtra(EXTRA_USER_AGENT).orEmpty(),
+                pageUrl = intent.getStringExtra(EXTRA_PAGE_URL),
+                masterUrl = intent.getStringExtra(EXTRA_MASTER_URL),
                 batchId = intent.getLongExtra(EXTRA_BATCH_ID, 0L)
             )
             // One Intent can carry a whole playlist; [task] is the template the
@@ -482,7 +494,9 @@ class DownloadService : Service() {
                 stopIfIdle()
                 return START_NOT_STICKY
             }
-            enqueueNew(tasks)
+            val recoverId = intent.getLongExtra(EXTRA_VIDEO_ID, -1L)
+            if (recoverId >= 0 && task.kind == Kind.GENERIC) enqueueRetry(recoverId, task)
+            else enqueueNew(tasks)
         }
         return START_NOT_STICKY
     }
@@ -564,7 +578,7 @@ class DownloadService : Service() {
      * alone: the user tapping retry on something that just restarted should not
      * get two writers on the same file.
      */
-    private fun enqueueRetry(videoId: Long) {
+    private fun enqueueRetry(videoId: Long, fresh: Task? = null) {
         if (videoId < 0) {
             stopIfIdle()
             return
@@ -578,14 +592,19 @@ class DownloadService : Service() {
                     // A quick Resume tap must wait for the old file writer to exit.
                     running[videoId]?.join()
                     val row = dao.getById(videoId)?.takeIf { it.canResume } ?: return@withLock
+                    if (fresh == null && row.forbidden) return@withLock
+                    if (fresh != null && (!row.forbidden || row.sourceUrl != fresh.url)) return@withLock
                     if (!ownedIds.add(videoId)) return@withLock
-                    if (dao.queueResume(videoId) == 0) {
+                    val queued = if (fresh == null) dao.queueResume(videoId) else
+                        dao.queueFreshRequest(videoId, fresh.headers, fresh.pageUrl, fresh.masterUrl)
+                    if (queued == 0) {
                         ownedIds.remove(videoId)
                         return@withLock
                     }
                     cancelledIds.remove(videoId)
                     getSystemService(NotificationManager::class.java).cancel(DONE_NOTIF_BASE + videoId.toInt())
-                    synchronized(lock) { pending.addLast(row.toTask()) }
+                    synchronized(lock) { pending.addLast(if (fresh == null) row.toTask() else row.toTask().copy(
+                        headers = fresh.headers, pageUrl = fresh.pageUrl, masterUrl = fresh.masterUrl)) }
                 }
             } finally {
                 synchronized(lock) { loading-- }
@@ -597,6 +616,8 @@ class DownloadService : Service() {
     private fun VideoEntity.toTask(): Task = Task(
         kind = runCatching { Kind.valueOf(request.kind) }.getOrElse { inferKind(sourceUrl) },
         url = sourceUrl,
+        pageUrl = request.pageUrl,
+        masterUrl = request.masterUrl,
         title = title,
         headers = request.headers,
         folderId = folderId,
@@ -763,7 +784,7 @@ class DownloadService : Service() {
             if (now - lastReport >= PROGRESS_INTERVAL_MS) {
                 lastReport = now
                 val speed = meter.sample(bytes)
-                DownloadProgressBus.update(id, percent, speed)
+                DownloadProgressBus.update(id, percent, speed, bytes)
                 nm.notify(progressNotifId, buildProgressNotification(id, task.title, percent, speed))
             }
         }
@@ -810,7 +831,7 @@ class DownloadService : Service() {
                     downloaded = true
                     notifyItemDone(task, id, ok = true)
                 } else {
-                    if (dao.failActive(id) > 0) notifyItemDone(task, id, ok = false)
+                    if (dao.failActive(id, if (produced != null) "Could not save the file" else null) > 0) notifyItemDone(task, id, ok = false)
                 }
             }
         } catch (e: CancellationException) {
@@ -821,7 +842,16 @@ class DownloadService : Service() {
                 withContext(NonCancellable) { settleStopped(id) }
             } else {
                 withContext(NonCancellable) {
-                    if (dao.failActive(id) > 0) notifyItemDone(task, id, ok = false)
+                    val reason = when (e) {
+                        is HlsFailure -> e.message
+                        is java.net.UnknownHostException -> "Server name could not be resolved"
+                        is java.net.SocketTimeoutException -> "Connection timed out"
+                        is java.net.ConnectException -> "Could not connect to the server"
+                        is javax.net.ssl.SSLException -> "Secure connection failed"
+                        else -> null
+                    }
+                    if (dao.failActive(id, reason) > 0) notifyItemDone(task, id, ok = false,
+                        allowRetry = !(e is HlsFailure && e.status == 403))
                 }
             }
         } finally {
@@ -870,6 +900,7 @@ class DownloadService : Service() {
                 // A cancelled socket surfaces here as a plain IOException; that
                 // is a stop, not a failure, and must not be retried.
                 currentCoroutineContext().ensureActive()
+                if (e is HlsFailure && e.status == 403) throw e
                 if (attempt >= MAX_JOB_ATTEMPTS - 1) throw e
                 null
             }
@@ -931,7 +962,9 @@ class DownloadService : Service() {
         ytHeight = ytHeight,
         mp3Bitrate = mp3Bitrate,
         userAgent = userAgent,
-        folderName = folderName
+        folderName = folderName,
+        pageUrl = pageUrl,
+        masterUrl = masterUrl
     )
 
     /**
@@ -964,8 +997,8 @@ class DownloadService : Service() {
         val sanitized = MediaStorage.sanitizeName(task.title)
         val videoType = detectVideoType(task.url)
         if (videoType == VideoType.HLS) {
-            val file = HlsMovieDownloader(hlsDownloader)
-                .download(task.url, workDir(id), task.headers, report) ?: return null
+            val file = HlsMovieDownloader(hlsDownloader) { url -> android.webkit.CookieManager.getInstance().getCookie(url) }
+                .download(task.url, workDir(id), task.headers, task.masterUrl, report) ?: return null
             return Produced(file, "$sanitized.${file.extension}", mimeForExtension(file.extension), file.length())
         }
         val extension = when (videoType) {
@@ -1357,8 +1390,8 @@ class DownloadService : Service() {
      * would bury the shade — and the ongoing summary, which is where the whole
      * batch can be cancelled. [showBatchDoneNotification] reports the lot once.
      */
-    private fun notifyItemDone(task: Task, id: Long, ok: Boolean) {
-        if (task.batchId == 0L) showDoneNotification(id, task.title, ok)
+    private fun notifyItemDone(task: Task, id: Long, ok: Boolean, allowRetry: Boolean = true) {
+        if (task.batchId == 0L) showDoneNotification(id, task.title, ok, allowRetry)
     }
 
     /** One line for a finished playlist, saying how many of it actually landed. */
@@ -1381,7 +1414,7 @@ class DownloadService : Service() {
             .notify(BATCH_DONE_NOTIF_BASE + batch.id.toInt(), n)
     }
 
-    private fun showDoneNotification(id: Long, title: String, ok: Boolean) {
+    private fun showDoneNotification(id: Long, title: String, ok: Boolean, allowRetry: Boolean) {
         val nm = getSystemService(NotificationManager::class.java)
         val builder = NotificationCompat.Builder(this, CHANNEL_ID)
             .setSmallIcon(
@@ -1396,7 +1429,7 @@ class DownloadService : Service() {
             .setAutoCancel(true)
         // The bytes that did arrive are still on disk, so this picks up where
         // the attempt stopped rather than starting the file over.
-        if (!ok) {
+        if (!ok && allowRetry) {
             builder.addAction(
                 android.R.drawable.stat_sys_download,
                 getString(R.string.resume_download),

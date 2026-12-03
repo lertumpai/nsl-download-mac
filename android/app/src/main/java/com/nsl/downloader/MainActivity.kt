@@ -111,6 +111,11 @@ class MainActivity : AppCompatActivity() {
         browserFragment.isVisible
 
     /** Jump to the Library tab (e.g. right after a download starts). */
+    fun reopenDownloadPage(video: com.nsl.downloader.data.VideoEntity) {
+        binding.bottomNav.selectedItemId = R.id.nav_browser
+        browserFragment.reopenDownloadPage(video)
+    }
+
     fun showLibrary() {
         binding.bottomNav.selectedItemId = R.id.nav_library
     }

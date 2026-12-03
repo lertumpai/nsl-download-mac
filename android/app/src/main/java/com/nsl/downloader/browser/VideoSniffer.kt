@@ -23,10 +23,10 @@ class VideoSniffer {
         if (url.isBlank()) return
         if (!isLikelyVideoUrl(url, mimeType)) return
         val key = normalizeKey(url)
-        if (found.containsKey(key)) return
         val candidate = Candidate(url, mimeType, headers, System.currentTimeMillis())
-        found[key] = candidate
-        onNewVideo?.invoke(candidate)
+        // Keep the latest request the player actually made, including query and headers.
+        // A repeat still represents one item in the picker.
+        if (found.put(key, candidate) == null) onNewVideo?.invoke(candidate)
     }
 
     fun snapshot(): List<Candidate> = found.values.sortedByDescending { it.seenAt }

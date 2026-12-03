@@ -63,6 +63,10 @@
     <string name="yt_playlist_format_title">Download playlist as…</string>
     <string name="detected_videos">Detected videos (%1$d)</string>
     <string name="no_videos_detected">No videos detected yet</string>
+    <string name="reopen_page">Open page</string>
+    <string name="reselect_video">Open the original video and select Download again.</string>
+    <string name="playlist_forbidden">The server denied access to the playlist (HTTP 403).</string>
+    <string name="play_main_video">Start playing the main video, then tap Download again.</string>
     <string name="yt_video_mp4">Video (MP4)</string>
     <string name="yt_audio_mp3">Audio (MP3)</string>
     <string name="yt_playlist_mp4">Whole playlist as MP4</string>

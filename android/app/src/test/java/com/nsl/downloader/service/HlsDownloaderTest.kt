@@ -70,10 +70,35 @@ class HlsDownloaderTest {
                 if (percent == 0 && bytes > 0) receivedBeforeCommit = true
             })
             assertTrue("speed must update before ordered segments are committed", receivedBeforeCommit)
-            assertTrue("more than six network workers", peak.get() <= 6)
+            assertTrue("more than twelve network workers", peak.get() <= 12)
             assertArrayEquals(ByteArray(20 * 1024) { (it / 1024).toByte() }, out.readBytes())
             assertFalse(File(out.parentFile, "${out.name}.segments").exists())
         } finally { out.delete(); ResumeLog.clear(out) }
+    }
+
+    @Test fun singleMovieUsesTheAvailableHostBudget() = runBlocking {
+        val payload = ByteArray(128 * 1024) { 0x47 }
+        for (limit in listOf(6, 12)) {
+            val peak = AtomicInteger()
+            val active = AtomicInteger()
+            val http = client { path ->
+                if (path == "/master") playlist(72) else {
+                    val current = active.incrementAndGet()
+                    peak.updateAndGet { maxOf(it, current) }
+                    try { Thread.sleep(60); payload } finally { active.decrementAndGet() }
+                }
+            }
+            val file = File.createTempFile("hls-budget", ".ts")
+            try {
+                val time = kotlin.system.measureTimeMillis {
+                    assertTrue(HlsDownloader(http, HlsHostPolicy(limit)).download(
+                        "https://cdn.test/master", file, emptyMap()) { _, _ -> })
+                }
+                assertEquals(limit, peak.get())
+                assertEquals(72L * payload.size, file.length())
+                println("HLS fixture: 9 MiB, $limit active requests, $time ms")
+            } finally { file.delete(); ResumeLog.clear(file) }
+        }
     }
 
     @Test fun failureKeepsOnlyTheContiguousPrefixAndRetryResumesIt() = runBlocking {
@@ -148,7 +173,61 @@ class HlsDownloaderTest {
             .body(body(chain.request().url.encodedPath).toResponseBody()).build()
     }.build()
 
-    @Test fun preservesDefaultAudioGroupWithExtensionlessPlaylists() {
+    @Test fun busyPlaylistHonorsRetryAfterAndForbiddenPlaylistReportsStatus() = runBlocking {
+        val calls = AtomicInteger()
+        val http = OkHttpClient.Builder().addInterceptor { chain ->
+            val code = when (calls.incrementAndGet()) { 1 -> 429; 2 -> 200; else -> 403 }
+            Response.Builder().request(chain.request()).protocol(Protocol.HTTP_1_1).code(code).message("test")
+                .header("Retry-After", "1").body(playlist(1).toResponseBody()).build()
+        }.build()
+        val downloader = HlsDownloader(http)
+        val url = "https://cdn.test/video.m3u8?token=private"
+        val elapsed = kotlin.system.measureTimeMillis {
+            assertEquals(url, downloader.listVariants(url, emptyMap()).single().url)
+        }
+        assertTrue("Retry-After was ignored", elapsed >= 950)
+        try {
+            downloader.listVariants(url, emptyMap())
+            fail("Expected a playlist error")
+        } catch (e: HlsFailure) {
+            assertEquals("Playlist HTTP 403", e.message)
+        }
+        assertEquals(3, calls.get())
+    }
+
+    @Test fun resumeFetchesEachPlaylistOnceAndIgnoresBrowserCacheHeaders() = runBlocking {
+        val requests = Collections.synchronizedList(mutableListOf<String>())
+        val http = OkHttpClient.Builder().addInterceptor { chain ->
+            val request = chain.request()
+            for (name in listOf("If-None-Match", "If-Modified-Since", "Range", "Host")) {
+                assertNull(request.header(name))
+            }
+            assertEquals("https://player.test/", request.header("Referer"))
+            requests.add(request.url.encodedPath)
+            val path = request.url.encodedPath
+            if (path != "/season/segment0") assertNull(request.header("Accept-Encoding"))
+            val responseUrl = if (path == "/entry") "https://cdn.test/season/master" else request.url.toString()
+            val bytes = when (path) {
+                "/entry" -> "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=100\nquality".toByteArray()
+                "/season/quality" -> playlist(1)
+                "/season/segment0" -> byteArrayOf(0x47, 2, 3)
+                else -> error("Unexpected request path")
+            }
+            Response.Builder().request(request.newBuilder().url(responseUrl).build())
+                .protocol(Protocol.HTTP_1_1).code(200).message("OK").body(bytes.toResponseBody()).build()
+        }.build()
+        val file = File.createTempFile("hls-cache", ".ts")
+        try {
+            val headers = mapOf("If-None-Match" to "cached", "if-modified-since" to "yesterday",
+                "Range" to "bytes=10-", "Accept-Encoding" to "br", "Host" to "old.test",
+                "Referer" to "https://player.test/")
+            assertTrue(HlsDownloader(http).download("https://cdn.test/entry", file, headers) { _, _ -> })
+            assertEquals(listOf("/entry", "/season/quality", "/season/segment0"), requests)
+            assertArrayEquals(byteArrayOf(0x47, 2, 3), file.readBytes())
+        } finally { file.delete(); ResumeLog.clear(file) }
+    }
+
+    @Test fun preservesDefaultAudioGroupWithExtensionlessPlaylists() = runBlocking {
         val text = """
             #EXTM3U
             #EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="a",NAME="Thai",DEFAULT=YES,URI="audio/main"

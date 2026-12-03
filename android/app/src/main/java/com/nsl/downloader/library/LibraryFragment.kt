@@ -39,7 +39,10 @@ class LibraryFragment : Fragment() {
         onClick = { openPlayer(it) },
         onDelete = { confirmDeleteSingle(it) },
         onLongClick = { showItemActions(it) },
-        onResume = { viewModel.resumeVideo(it) },
+        onResume = { video ->
+            if (video.forbidden) (requireActivity() as com.nsl.downloader.MainActivity).reopenDownloadPage(video)
+            else viewModel.resumeVideo(video)
+        },
         onPause = { viewModel.pauseVideo(it) },
         onToggleSelect = { viewModel.toggleSelection(it) }
     )
@@ -363,7 +366,11 @@ class LibraryFragment : Fragment() {
     private fun showItemActions(video: VideoEntity) {
         val actions = if (video.status == DownloadStatus.FAILED) {
             buildList<Pair<String, () -> Unit>> {
-                if (video.canResume) {
+                if (video.forbidden) {
+                    add(getString(R.string.reopen_page) to {
+                        (requireActivity() as com.nsl.downloader.MainActivity).reopenDownloadPage(video)
+                    })
+                } else if (video.canResume) {
                     add(getString(R.string.resume_download) to { confirmResume(video) })
                 }
                 add(getString(R.string.remove) to { confirmDeleteSingle(video) })

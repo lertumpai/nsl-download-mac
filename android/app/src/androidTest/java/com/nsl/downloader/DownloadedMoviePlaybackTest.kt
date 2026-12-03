@@ -37,6 +37,12 @@ class DownloadedMoviePlaybackTest {
     private val context = instrumentation.targetContext
     private fun main(block: () -> Unit) = instrumentation.runOnMainSync(block)
 
+    @Test fun publishedDownloadKeepsAudioAndVideoThroughTheEnd() {
+        val location = InstrumentationRegistry.getArguments().getString("publishedMovieUri")
+        assumeTrue("Requires a downloaded movie", location != null)
+        checkExo(Uri.parse(location!!))
+    }
+
     @Test fun downloadedMoviesPlayInExoPlayerAndPlatformPlayer() {
         assumeTrue(InstrumentationRegistry.getArguments().getString("savedMovies") == "true")
         for (index in 1..3) {
@@ -175,9 +181,11 @@ class DownloadedMoviePlaybackTest {
             scenario.onActivity { duration = it.findViewById<PlayerView>(R.id.playerView).player!!.duration }
             for (target in listOf(duration / 2, (duration - 10_000).coerceAtLeast(0))) {
                 var before = 0
+                var audioBefore = 0
                 scenario.onActivity {
                     val player = it.findViewById<PlayerView>(R.id.playerView).player as ExoPlayer
                     before = player.videoDecoderCounters!!.renderedOutputBufferCount
+                    audioBefore = player.audioDecoderCounters!!.renderedOutputBufferCount
                     player.seekTo(target)
                 }
                 val deadline = SystemClock.elapsedRealtime() + 20_000
@@ -187,7 +195,8 @@ class DownloadedMoviePlaybackTest {
                         val player = it.findViewById<PlayerView>(R.id.playerView).player as ExoPlayer
                         player.playerError?.let { throw AssertionError("Seek failed", it) }
                         passed = player.currentPosition >= target + 1000 &&
-                            player.videoDecoderCounters!!.renderedOutputBufferCount > before + 10
+                            player.videoDecoderCounters!!.renderedOutputBufferCount > before + 10 &&
+                            player.audioDecoderCounters!!.renderedOutputBufferCount > audioBefore + 10
                     }
                     SystemClock.sleep(100)
                 }

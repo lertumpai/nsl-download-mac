@@ -44,6 +44,17 @@ class HlsSegmentFetcherTest {
         } finally { file.delete() }
     }
 
+    @Test fun slowFirstByteDoesNotRestartAHealthyRequest() = runBlocking {
+        val file = output()
+        try {
+            Server(Mode.HEALTHY_DELAY).use { server ->
+                assertTrue(fetcher(window = 20L).fetch(server.url, emptyMap(), file) { })
+                assertArrayEquals(server.payload, file.readBytes())
+                assertEquals(1, server.calls.get())
+            }
+        } finally { file.delete() }
+    }
+
     @Test fun truncatedSegmentResumesWithoutDownloadingItsPrefixTwice() = runBlocking {
         val file = output()
         try {

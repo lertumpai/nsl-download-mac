@@ -1,6 +1,7 @@
 package com.nsl.downloader.data
 
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.flow.StateFlow
 
 /**
@@ -10,20 +11,16 @@ import kotlinx.coroutines.flow.StateFlow
  */
 object DownloadProgressBus {
 
-    data class Info(val percent: Int, val bytesPerSec: Long)
+    data class Info(val percent: Int, val bytesPerSec: Long, val received: Long = 0)
 
     private val _state = MutableStateFlow<Map<Long, Info>>(emptyMap())
     val state: StateFlow<Map<Long, Info>> = _state
 
-    fun update(id: Long, percent: Int, bytesPerSec: Long) {
-        _state.value = _state.value.toMutableMap().apply {
-            put(id, Info(percent.coerceIn(0, 100), bytesPerSec))
-        }
+    fun update(id: Long, percent: Int, bytesPerSec: Long, received: Long = 0) {
+        _state.update { it + (id to Info(percent.coerceIn(-1, 100), bytesPerSec, received)) }
     }
 
     fun clear(id: Long) {
-        if (_state.value.containsKey(id)) {
-            _state.value = _state.value.toMutableMap().apply { remove(id) }
-        }
+        _state.update { it - id }
     }
 }

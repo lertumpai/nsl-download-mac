@@ -26,6 +26,9 @@ import androidx.lifecycle.lifecycleScope
 import com.google.android.material.dialog.MaterialAlertDialogBuilder
 import com.nsl.downloader.R
 import com.nsl.downloader.bilibili.BilibiliResolver
+import com.nsl.downloader.data.VideoEntity
+import com.nsl.downloader.service.HlsFailure
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import com.nsl.downloader.data.DownloadQueueBus
 import com.nsl.downloader.databinding.FragmentBrowserBinding
 import com.nsl.downloader.service.DownloadService
@@ -49,6 +52,7 @@ import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import okhttp3.OkHttpClient
+import org.json.JSONTokener
 
 class BrowserFragment : Fragment() {
 
@@ -60,6 +64,8 @@ class BrowserFragment : Fragment() {
 
     private inner class Tab(val opener: Tab? = null) {
         val sniffer = VideoSniffer()
+        var recovery: VideoEntity? = null
+        private val isCurrent get() = _binding != null && tabs.getOrNull(currentTabIndex) === this
         private val mobileAgent = WebSettings.getDefaultUserAgent(requireContext()).replace("; wv", "")
         // Keep a desktop site's popup in the same mode through its sign-in
         // redirects; changing UA midway can restart a form submission.
@@ -173,7 +179,7 @@ class BrowserFragment : Fragment() {
                     videoHeight = 0
                     injectBackgroundScript(view)
                     injectVkScript(view, url)
-                    if (this@Tab === currentTab) {
+                    if (this@Tab.isCurrent) {
                         binding.urlBar.setText(url)
                         updateFab()
                     }
@@ -190,7 +196,7 @@ class BrowserFragment : Fragment() {
                 ) {
                     super.doUpdateVisitedHistory(view, url, isReload)
                     injectVkScript(view, url)
-                    if (this@Tab === currentTab) updateFab()
+                    if (this@Tab.isCurrent) updateFab()
                 }
 
                 override fun onPageFinished(view: WebView?, url: String?) {
@@ -198,10 +204,10 @@ class BrowserFragment : Fragment() {
                     injectBackgroundScript(view)
                     injectAdBlockScript(view)
                     injectVkScript(view, url)
-                    if (pictureInPictureActive && this@Tab === currentTab) {
+                    if (pictureInPictureActive && this@Tab.isCurrent) {
                         view?.evaluateJavascript(BrowserScripts.PIP_FIT_ON, null)
                     }
-                    if (this@Tab === currentTab) {
+                    if (this@Tab.isCurrent) {
                         binding.progressBar.visibility = View.GONE
                         updateFab()
                     }
@@ -210,7 +216,7 @@ class BrowserFragment : Fragment() {
             wv.webChromeClient = object : WebChromeClient() {
                 override fun onProgressChanged(view: WebView?, newProgress: Int) {
                     if (newProgress >= 40) injectAdBlockScript(view)
-                    if (this@Tab === currentTab) {
+                    if (this@Tab.isCurrent) {
                         binding.progressBar.progress = newProgress
                         binding.progressBar.visibility =
                             if (newProgress < 100) View.VISIBLE else View.GONE
@@ -262,9 +268,7 @@ class BrowserFragment : Fragment() {
             }
             wv.setOnLongClickListener { showLongPressMenu(wv) }
             sniffer.onNewVideo = {
-                if (this === currentTab) {
-                    requireActivity().runOnUiThread { updateFab() }
-                }
+                uiHandler.post { if (isCurrent) updateFab() }
             }
         }
 
@@ -319,7 +323,7 @@ class BrowserFragment : Fragment() {
             if (videoWidth == width && videoHeight == height) return
             videoWidth = width
             videoHeight = height
-            if (this === currentTab) {
+            if (isCurrent) {
                 (activity as? com.nsl.downloader.MainActivity)?.refreshPictureInPictureParams()
             }
         }
@@ -335,7 +339,7 @@ class BrowserFragment : Fragment() {
 
             @android.webkit.JavascriptInterface
             fun onMediaState(playing: Boolean, title: String?) {
-                webView.post { setPlaying(playing, title.orEmpty()) }
+                webView.post { if (this@Tab in tabs) setPlaying(playing, title.orEmpty()) }
             }
 
             @android.webkit.JavascriptInterface
@@ -661,6 +665,29 @@ class BrowserFragment : Fragment() {
         }
     }
 
+    fun reopenDownloadPage(video: VideoEntity) {
+        val page = video.request.pageUrl?.toHttpUrlOrNull()
+        val referer = video.request.headers.entries.firstOrNull { it.key.equals("Referer", true) }
+            ?.value?.toHttpUrlOrNull()
+        // Older rows may contain only the site origin. Prefer the actual tab that saw this stream.
+        val existing = tabs.indexOfFirst { tab ->
+            val tabUrl = tab.webView.url?.toHttpUrlOrNull()
+            val title = tab.webView.title
+            (page != null && tabUrl == page) || tab.sniffer.snapshot().any { it.url == video.sourceUrl } ||
+                (page == null && referer != null && tabUrl?.host == referer.host && !title.isNullOrBlank() &&
+                    (video.title == title || video.title.startsWith("$title (")))
+        }
+        if (existing >= 0) {
+            switchToTab(existing)
+            currentWebView.reload()
+        } else {
+            val destination = page ?: referer
+            if (destination != null) addNewTab(destination.toString())
+        }
+        currentTab.recovery = video
+        Toast.makeText(requireContext(), R.string.reselect_video, Toast.LENGTH_LONG).show()
+    }
+
     private fun addNewTab(url: String = "https://www.google.com") {
         val tab = Tab()
         attachTab(tab)
@@ -959,7 +986,8 @@ class BrowserFragment : Fragment() {
         if (count > 0 || youTube || vk || movie || bilibili) {
             binding.fabDownload.show()
             binding.fabDownload.text =
-                if (youTube || vk || movie || bilibili) getString(R.string.download) else "Download ($count)"
+                if (youTube || vk || movie || bilibili || isMissAvPage(currentWebView.url.orEmpty()))
+                    getString(R.string.download) else "Download ($count)"
             onFooterCollapsedChanged(
                 (activity as? com.nsl.downloader.MainActivity)?.isFooterCollapsed() ?: false
             )
@@ -992,7 +1020,41 @@ class BrowserFragment : Fragment() {
             url != null && isYouTubePage() -> showYouTubeDialog(url, youTubePageTitle(url))
             url != null && isVkPage() -> showVkDialog(url)
             url != null && MovieResolver.isMoviePage(url) -> showMovieDialog(url)
+            url != null && isMissAvPage(url) -> chooseMissAvVideo(url)
             else -> showVideoPicker()
+        }
+    }
+
+    private fun isMissAvPage(url: String): Boolean {
+        val host = android.net.Uri.parse(url).host?.lowercase() ?: return false
+        return host == "missav.live" || host.endsWith(".missav.live")
+    }
+
+    private fun chooseMissAvVideo(pageUrl: String) {
+        val tab = currentTab
+        // The same document plays MP4 ads and fetches several HLS qualities.
+        // The URL attached to the main player is the master with all qualities.
+        tab.webView.evaluateJavascript("""
+            (function () {
+                var hls = window.hls;
+                var video = window.player && window.player.media;
+                if (hls && hls.media && hls.media.tagName === 'VIDEO' &&
+                    (!video || video === hls.media) && hls.url) return hls.url;
+                if (video && /^https?:\/\//i.test(video.currentSrc)) return video.currentSrc;
+                var type = document.querySelector('meta[property="og:type"]');
+                return video || (type && type.content.indexOf('video') === 0) ? '' : null;
+            })()
+        """.trimIndent()) { json ->
+            if (_binding == null || tabs.getOrNull(currentTabIndex) !== tab || tab.webView.url != pageUrl) {
+                return@evaluateJavascript
+            }
+            val url = json?.let { runCatching { JSONTokener(it).nextValue() as? String }.getOrNull() }
+            val candidate = tab.sniffer.snapshot().firstOrNull { it.url == url }
+            when {
+                url == null -> showVideoPicker()
+                candidate != null -> onVideoChosen(candidate)
+                else -> Toast.makeText(requireContext(), R.string.play_main_video, Toast.LENGTH_LONG).show()
+            }
         }
     }
 
@@ -1466,22 +1528,32 @@ class BrowserFragment : Fragment() {
     }
 
     private fun onVideoChosen(candidate: VideoSniffer.Candidate) {
-        val pageTitle = currentWebView.title ?: guessTitleFromUrl(candidate.url)
-        val headers = buildHeaders(candidate.url, candidate.headers)
+        val url = candidate.url
+        val tab = currentTab
+        val pageUrl = tab.webView.url
+        val pageTitle = tab.webView.title ?: guessTitleFromUrl(url)
+        val headers = buildHeaders(url, candidate.headers)
 
-        if (detectVideoType(candidate.url) != VideoType.HLS) {
-            startDownload(candidate.url, pageTitle, headers)
+        if (detectVideoType(url) != VideoType.HLS) {
+            startDownload(url, pageTitle, headers)
             return
         }
 
         Toast.makeText(requireContext(), "Reading qualities…", Toast.LENGTH_SHORT).show()
         viewLifecycleOwner.lifecycleScope.launch {
-            val variants = withContext(Dispatchers.IO) {
-                runCatching { HlsDownloader(probeClient).listVariants(candidate.url, headers) }
-                    .getOrDefault(emptyList())
+            val result = withContext(Dispatchers.IO) {
+                runCatching {
+                    HlsDownloader(probeClient).session(url) { CookieManager.getInstance().getCookie(it) }
+                        .listVariants(url, headers)
+                }
             }
-            if (!isAdded) return@launch
-            showQualityDialog(candidate.url, pageTitle, variants, headers)
+            if (tabs.getOrNull(currentTabIndex) !== tab || tab.webView.url != pageUrl) return@launch
+            val error = result.exceptionOrNull()
+            if (error is HlsFailure && error.status == 403) {
+                Toast.makeText(requireContext(), R.string.playlist_forbidden, Toast.LENGTH_LONG).show()
+                return@launch
+            }
+            showQualityDialog(url, pageTitle, result.getOrDefault(emptyList()), headers)
         }
     }
 
@@ -1508,20 +1580,23 @@ class BrowserFragment : Fragment() {
             .setTitle("Select quality")
             .setItems(labels) { _, which ->
                 val v = sorted[which]
-                startDownload(v.url, "$title (${v.height}p)", headers)
+                startDownload(v.url, "$title (${v.height}p)", headers, masterUrl = playlistUrl)
             }
             .setNegativeButton("Cancel", null)
             .show()
     }
 
-    private fun startDownload(url: String, title: String, headers: HashMap<String, String>) {
-        DownloadService.start(requireContext(), url, title, headers)
+    private fun startDownload(url: String, title: String, headers: HashMap<String, String>, masterUrl: String? = null) {
+        val recoverId = currentTab.recovery?.takeIf { it.sourceUrl == url }?.id
+        currentTab.recovery = null
+        DownloadService.start(requireContext(), url, title, headers, pageUrl = currentWebView.url,
+            masterUrl = masterUrl, recoverId = recoverId)
         Toast.makeText(requireContext(), R.string.download_started, Toast.LENGTH_SHORT).show()
         (activity as? com.nsl.downloader.MainActivity)?.showLibrary()
     }
 
     private fun buildHeaders(videoUrl: String, captured: Map<String, String>): HashMap<String, String> {
-        val h = HashMap<String, String>()
+        val h = java.util.TreeMap<String, String>(String.CASE_INSENSITIVE_ORDER)
         captured.forEach { (k, v) -> if (v.isNotBlank()) h[k] = v }
         h["User-Agent"] = currentWebView.settings.userAgentString
         currentWebView.url?.let { page ->
@@ -1536,7 +1611,7 @@ class BrowserFragment : Fragment() {
                 h["Cookie"] = it
             }
         }
-        return h
+        return HashMap(h)
     }
 
     fun onBackPressed(): Boolean {

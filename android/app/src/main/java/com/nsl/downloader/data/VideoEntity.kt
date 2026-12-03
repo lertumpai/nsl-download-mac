@@ -21,7 +21,8 @@ data class VideoEntity(
     /** MIME type of the produced file, e.g. video/mp4 or audio/mpeg. */
     val mimeType: String = "video/mp4",
     /** How to fetch this entry again if the first attempt did not finish. */
-    @Embedded(prefix = "req_") val request: DownloadRequest = DownloadRequest()
+    @Embedded(prefix = "req_") val request: DownloadRequest = DownloadRequest(),
+    val failureReason: String? = null
 ) {
     /**
      * A failed download can be picked back up as long as we still know where it
@@ -32,6 +33,10 @@ data class VideoEntity(
      */
     val canResume: Boolean
         get() = (status == DownloadStatus.FAILED || status == DownloadStatus.PAUSED) && sourceUrl.isNotBlank()
+
+    val forbidden: Boolean
+        get() = status == DownloadStatus.FAILED && failureReason in setOf(
+            "Video segment HTTP 403", "Playlist HTTP 403", "Key HTTP 403")
 
     val canPause: Boolean
         get() = status == DownloadStatus.DOWNLOADING || status == DownloadStatus.PENDING
@@ -72,7 +77,9 @@ data class DownloadRequest(
     val ytHeight: Int = 0,
     val mp3Bitrate: Int = 192,
     val userAgent: String = "",
-    val folderName: String? = null
+    val folderName: String? = null,
+    val pageUrl: String? = null,
+    val masterUrl: String? = null
 )
 
 enum class DownloadStatus { PENDING, DOWNLOADING, PAUSED, COMPLETED, FAILED }

@@ -24,8 +24,8 @@ of any content/streaming type, and **play them back** with a gesture-driven play
     Servers without range support use a sequential transfer.
   - **HLS** → native downloader (`HlsDownloader`): downloads the chosen variant,
     parses the media playlist, **decrypts AES-128 segments**, and concatenates to a
-    playable `.ts`. No ffmpeg dependency. Six network workers use a rolling window
-    of up to 12 segments, so a slow segment does not block the next batch. Temporary
+    playable `.ts`. No ffmpeg dependency. Up to twelve network workers use a rolling window
+    of up to 24 segments, so a slow segment does not block the next batch. Temporary
     files and streamed decryption keep memory bounded; output stays in playlist order.
   - DASH/progressive → fetched directly (64 KB buffered I/O).
 - **Concurrent downloads** — choose **1–10 videos at once** in Settings; the rest queue.
@@ -41,7 +41,7 @@ of any content/streaming type, and **play them back** with a gesture-driven play
 - **HLS connection recovery** — recover idle or very slow segment responses, resume
   their partial bytes when ranges are supported, and temporarily use separate HTTP/1.1
   connections after transport failures. A shared limit of 12 active segment requests
-  per host prevents ten downloads from opening 60 requests to the same CDN. HTTP
+  per host prevents ten downloads from opening 120 requests to the same CDN. HTTP
   429/503 responses trigger shared backoff, including the server's Retry-After.
 - **Background transfers** — bounded CPU wake-lock leases and a Wi-Fi lock are held
   while downloads are active and released when all work pauses/finishes or the

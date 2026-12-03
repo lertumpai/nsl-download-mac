@@ -69,7 +69,11 @@ class VideoAdapter(
             checkbox.isChecked = row.selected
             btnResume.visibility =
                 if ((video.canResume || video.canPause) && !row.selectionActive && !row.repairBatchActive) View.VISIBLE else View.GONE
-            btnResume.setText(if (video.canPause) R.string.pause_download else R.string.resume_download)
+            btnResume.setText(when {
+                video.canPause -> R.string.pause_download
+                video.forbidden -> R.string.reopen_page
+                else -> R.string.resume_download
+            })
             btnDelete.visibility =
                 if (row.selectionActive || row.repairBatchActive) View.GONE else View.VISIBLE
 
@@ -95,6 +99,7 @@ class VideoAdapter(
                             progressBar.progress = p.percent
                             statusBadge.text = buildString {
                                 append("${p.percent}%")
+                                if (p.percent == 0 && p.received > 0) append(" • ${formatSize(p.received)}")
                                 if (p.bytesPerSec > 0) append(" • ${formatSpeed(p.bytesPerSec)}")
                             }
                         } else {
@@ -108,7 +113,7 @@ class VideoAdapter(
                 }
                 DownloadStatus.FAILED -> {
                     statusBadge.visibility = View.VISIBLE
-                    statusBadge.text = root.context.getString(R.string.library_failed)
+                    statusBadge.text = video.failureReason ?: root.context.getString(R.string.library_failed)
                     root.alpha = 0.6f
                 }
                 DownloadStatus.PAUSED -> {

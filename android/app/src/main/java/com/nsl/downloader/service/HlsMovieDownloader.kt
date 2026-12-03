@@ -5,12 +5,22 @@ import kotlinx.coroutines.ensureActive
 import java.io.File
 
 /** Keeps an HLS master's audio rendition attached to its video through download and mux. */
-class HlsMovieDownloader(private val hls: HlsDownloader) {
+class HlsMovieDownloader(
+    private val downloader: HlsDownloader,
+    private val browserCookies: (String) -> String? = { null }
+) {
     suspend fun download(
         url: String, directory: File, headers: Map<String, String>,
+        masterUrl: String? = null,
         report: (Int, Long) -> Unit
     ): File? {
-        val variant = hls.listVariants(url, headers).firstOrNull() ?: return null
+        val entryUrl = masterUrl ?: url
+        val hls = downloader.session(entryUrl, browserCookies)
+        val playlist = hls.loadPlaylist(entryUrl, headers)
+        val variants = hls.variants(playlist)
+        val variant = if (masterUrl == null) variants.first() else variants.firstOrNull { it.url == url }
+            ?: HlsDownloader.Variant(url, 0, 0, 0)
+        val media = if (variant.url == playlist.url) playlist else hls.loadPlaylist(variant.url, headers)
         val video = File(directory, "media.ts")
         val audioUrl = variant.audioUrl
         // Every stream ends in a mux, whether or not its audio arrived
@@ -21,7 +31,7 @@ class HlsMovieDownloader(private val hls: HlsDownloader) {
         val videoShare = if (audioUrl == null) 85 else 80
         val muxFrom = if (audioUrl == null) 85 else 95
         var videoBytes = 0L
-        if (!hls.download(variant.url, video, headers) { percent, bytes ->
+        if (!hls.download(media, video, headers) { percent, bytes ->
             videoBytes = bytes
             report(percent * videoShare / 100, bytes)
         }) return null

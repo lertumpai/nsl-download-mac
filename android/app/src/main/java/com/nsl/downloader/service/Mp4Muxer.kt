@@ -37,8 +37,7 @@ object Mp4Muxer {
 
     fun repair(context: Context, source: Uri, output: File,
         onProgress: (Int) -> Unit = {}, checkCancelled: () -> Unit = {}): Boolean = muxSources(
-        { it.setDataSource(context, source, null) },
-        { it.setDataSource(context, source, null) }, output, onProgress, checkCancelled)
+        { it.setDataSource(context, source, null) }, null, output, onProgress, checkCancelled)
 
     /**
      * Rewrites one already-downloaded file (typically a concatenated transport
@@ -52,8 +51,7 @@ object Mp4Muxer {
      */
     fun remux(input: File, output: File,
         onProgress: (Int) -> Unit = {}, checkCancelled: () -> Unit = {}): Boolean = muxSources(
-        { it.setDataSource(input.absolutePath) },
-        { it.setDataSource(input.absolutePath) }, output, onProgress, checkCancelled,
+        { it.setDataSource(input.absolutePath) }, null, output, onProgress, checkCancelled,
         requireAudio = false)
 
     fun needsAudioRepair(context: Context, source: Uri): Boolean {
@@ -71,18 +69,18 @@ object Mp4Muxer {
 
     private fun muxSources(
         setVideoSource: (MediaExtractor) -> Unit,
-        setAudioSource: (MediaExtractor) -> Unit,
+        setAudioSource: ((MediaExtractor) -> Unit)?,
         output: File, onProgress: (Int) -> Unit, checkCancelled: () -> Unit,
         requireAudio: Boolean = true
     ): Boolean {
         var muxer: MediaMuxer? = null
         val videoExtractor = MediaExtractor()
-        val audioExtractor = MediaExtractor()
+        val audioExtractor = if (setAudioSource == null) videoExtractor else MediaExtractor()
         var complete = false
 
         try {
             setVideoSource(videoExtractor)
-            setAudioSource(audioExtractor)
+            setAudioSource?.invoke(audioExtractor)
 
             val videoTrack = selectTrack(videoExtractor, "video/") ?: return false
             val audioTrack = selectTrack(audioExtractor, "audio/")
@@ -103,12 +101,21 @@ object Mp4Muxer {
                 DEFAULT_BUFFER_BYTES
             )
             val buffer = ByteBuffer.allocate(bufferSize)
-            val videoUntil = if (outAudio == null) 100 else 70
-            copyTrack(videoExtractor, videoFormat, muxer, outVideo, buffer, 0, videoUntil,
-                onProgress, checkCancelled)
-            if (outAudio != null && audioFormat != null) {
-                copyTrack(audioExtractor, audioFormat, muxer, outAudio, buffer, 70, 100,
+            val video = Track(outVideo, videoFormat)
+            val audio = if (outAudio != null && audioFormat != null) Track(outAudio, audioFormat) else null
+            if (audioExtractor === videoExtractor) {
+                // Drain both tracks as they arrive. Scanning a long TS once per track
+                // can exhaust the platform extractor while it queues the unread track.
+                val tracks = mutableMapOf(videoTrack to video)
+                if (audioTrack != null && audio != null) tracks[audioTrack] = audio
+                copyTracks(videoExtractor, tracks, muxer, buffer, 0, 100, onProgress, checkCancelled)
+            } else {
+                copyTracks(videoExtractor, mapOf(videoTrack to video), muxer, buffer, 0, 70,
                     onProgress, checkCancelled)
+                if (audioTrack != null && audio != null) {
+                    copyTracks(audioExtractor, mapOf(audioTrack to audio), muxer, buffer, 70, 100,
+                        onProgress, checkCancelled)
+                }
             }
             checkCancelled()
             // stop() writes the MP4 sample tables. A failure here must not be
@@ -123,7 +130,7 @@ object Mp4Muxer {
         } finally {
             runCatching { muxer?.release() }
             runCatching { videoExtractor.release() }
-            runCatching { audioExtractor.release() }
+            if (audioExtractor !== videoExtractor) runCatching { audioExtractor.release() }
             if (!complete) output.delete()
         }
     }
@@ -142,11 +149,15 @@ object Mp4Muxer {
     private fun maxInputSize(format: MediaFormat): Int =
         runCatching { format.getInteger(MediaFormat.KEY_MAX_INPUT_SIZE) }.getOrDefault(0)
 
-    private fun copyTrack(
+    private class Track(val outputIndex: Int, format: MediaFormat) {
+        val isAac = format.getString(MediaFormat.KEY_MIME) == "audio/mp4a-latm"
+        val durationUs = runCatching { format.getLong(MediaFormat.KEY_DURATION) }.getOrDefault(0L)
+    }
+
+    private fun copyTracks(
         extractor: MediaExtractor,
-        format: MediaFormat,
+        tracks: Map<Int, Track>,
         muxer: MediaMuxer,
-        outputTrack: Int,
         buffer: ByteBuffer,
         progressFrom: Int,
         progressTo: Int,
@@ -154,9 +165,7 @@ object Mp4Muxer {
         checkCancelled: () -> Unit
     ) {
         val info = MediaCodec.BufferInfo()
-        val durationUs = runCatching {
-            format.getLong(MediaFormat.KEY_DURATION)
-        }.getOrDefault(0L)
+        val durationUs = tracks.values.maxOf { it.durationUs }
         var lastProgress = -1
         fun report(sampleTimeUs: Long, complete: Boolean = false) {
             val progress = if (complete || durationUs <= 0L) {
@@ -167,7 +176,7 @@ object Mp4Muxer {
                         (progressTo - progressFrom) / durationUs
                     ).toInt()
             }
-            if (progress != lastProgress) {
+            if (progress > lastProgress) {
                 lastProgress = progress
                 onProgress(progress)
             }
@@ -179,7 +188,8 @@ object Mp4Muxer {
             buffer.clear()
             val size = extractor.readSampleData(buffer, 0)
             if (size < 0) break
-            val aacFrames = if (format.getString(MediaFormat.KEY_MIME) == "audio/mp4a-latm") {
+            val track = tracks.getValue(extractor.sampleTrackIndex)
+            val aacFrames = if (track.isAac) {
                 AdtsSamples.split(buffer, size)
             } else null
             if (aacFrames != null) {
@@ -188,14 +198,14 @@ object Mp4Muxer {
                     info.size = frame.size
                     info.presentationTimeUs = extractor.sampleTime + frame.timeOffsetUs
                     info.flags = MediaCodec.BUFFER_FLAG_KEY_FRAME
-                    muxer.writeSampleData(outputTrack, buffer, info)
+                    muxer.writeSampleData(track.outputIndex, buffer, info)
                 }
             } else {
                 info.offset = 0
                 info.size = size
                 info.presentationTimeUs = extractor.sampleTime
                 info.flags = sampleFlagsToBufferFlags(extractor.sampleFlags)
-                muxer.writeSampleData(outputTrack, buffer, info)
+                muxer.writeSampleData(track.outputIndex, buffer, info)
             }
             report(info.presentationTimeUs)
             // Some device extractors keep exposing the final sample after

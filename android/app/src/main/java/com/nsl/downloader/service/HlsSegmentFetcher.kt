@@ -40,6 +40,20 @@ internal class HlsHostPolicy(private val maxRequestsPerHost: Int = 12) {
         host(name).retryAt.updateAndGet { maxOf(it, deadline) }
     }
 
+    fun backoffForResponse(host: String, response: Response, attempt: Int) {
+        backoff(host, retryAfterMillis(response.header("Retry-After")) ?: (500L shl attempt.coerceAtMost(4)))
+    }
+
+    private fun retryAfterMillis(value: String?): Long? {
+        if (value == null) return null
+        value.trim().toLongOrNull()?.let { return it.coerceIn(0L, 86_400L) * 1000 }
+        return runCatching {
+            val parser = SimpleDateFormat("EEE, dd MMM yyyy HH:mm:ss zzz", Locale.US)
+            parser.timeZone = TimeZone.getTimeZone("GMT")
+            (parser.parse(value)!!.time - System.currentTimeMillis()).coerceIn(0L, 86_400_000L)
+        }.getOrNull()
+    }
+
     fun preferHttp1(name: String) = host(name).http1Until.get() > System.nanoTime()
     fun recoverConnection(name: String) {
         host(name).http1Until.set(System.nanoTime() + TimeUnit.MINUTES.toNanos(5))
@@ -66,12 +80,7 @@ internal class HlsSegmentFetcher(
     private val contentRange = Regex("bytes (\\d+)-(\\d+)/(\\d+)", RegexOption.IGNORE_CASE)
 
     suspend fun fetch(url: String, headers: Map<String, String>, target: File, onBytes: (Int) -> Unit): Boolean {
-        val base = Request.Builder().url(url).apply {
-            headers.forEach { (key, value) -> if (value.isNotBlank()) header(key, value) }
-            removeHeader("Range")
-            removeHeader("If-Range")
-            header("Accept-Encoding", "identity")
-        }.build()
+        val base = hlsRequest(url, headers).newBuilder().header("Accept-Encoding", "identity").build()
         var total = -1L
         var validator: String? = null
         var slowRecoveries = 0
@@ -85,7 +94,6 @@ internal class HlsSegmentFetcher(
                     validator?.let { header("If-Range", it) }
                 }
             }.build()
-            var fatal = false
             try {
                 val ok = hosts.transfer(request.url.host) {
                     val selected = if (hosts.preferHttp1(request.url.host)) recoveryClient else client
@@ -96,12 +104,14 @@ internal class HlsSegmentFetcher(
                         monitor(call, received, wasSlow, slowRecoveries < 2) {
                             useCall(call) { response ->
                                 if (response.code == 429 || response.code == 503) {
-                                    hosts.backoff(request.url.host, retryAfterMillis(response.header("Retry-After"))
-                                        ?: (500L shl attempt.coerceAtMost(4)))
+                                    hosts.backoffForResponse(request.url.host, response, attempt)
+                                    if (attempt == 7) throw HlsFailure("Video segment HTTP ${response.code}", status = response.code)
                                     throw Busy()
                                 }
                                 if (!response.isSuccessful) {
-                                    fatal = response.code in listOf(401, 403, 404, 410)
+                                    if (response.code in listOf(401, 403, 404, 410) || attempt == 7) {
+                                        throw HlsFailure("Video segment HTTP ${response.code}", status = response.code)
+                                    }
                                     return@useCall false
                                 }
                                 val body = response.body ?: return@useCall false
@@ -132,7 +142,7 @@ internal class HlsSegmentFetcher(
                                 validator = responseValidator ?: validator.takeIf { append }
                                 val buffer = ByteArray(64 * 1024)
                                 var position = if (append) offset else 0L
-                                target.outputStream(append).use { out ->
+                                target.outputStream(append).buffered(buffer.size).use { out ->
                                     val input = body.byteStream()
                                     while (true) {
                                         currentCoroutineContext().ensureActive()
@@ -155,8 +165,9 @@ internal class HlsSegmentFetcher(
                     }
                 }
                 if (ok) return true
-                if (fatal) return false
             } catch (e: CancellationException) {
+                throw e
+            } catch (e: HlsFailure) {
                 throw e
             } catch (_: InvalidRange) {
                 // An untrusted range must not be joined to the retained prefix.
@@ -165,7 +176,12 @@ internal class HlsSegmentFetcher(
                 validator = null
             } catch (_: Busy) {
                 // The shared host gate handles Retry-After for every movie.
-            } catch (_: IOException) {
+            } catch (e: IOException) {
+                if (e.message.orEmpty().contains("ENOSPC") || e.message.orEmpty().contains("No space left")) {
+                    throw HlsFailure("Storage is full")
+                }
+                if (attempt == 7 && (e is java.net.SocketException || e is java.net.SocketTimeoutException ||
+                        e is java.net.UnknownHostException || e is javax.net.ssl.SSLException)) throw e
                 hosts.recoverConnection(request.url.host)
             }
             currentCoroutineContext().ensureActive()
@@ -188,7 +204,9 @@ internal class HlsSegmentFetcher(
                 previous = now
                 // An intentional app-wide cap must never trigger recovery.
                 if (RateLimiter.bytesPerSecond > 0L) continue
-                if (delta == 0L || (recoverSlow && delta * 1000 / slowWindowMs < minBytesPerSecond)) {
+                // Allow the configured HTTP timeout for the first byte. A slow CDN
+                // can consistently take longer than one sampling window to respond.
+                if (recoverSlow && now > 0 && delta * 1000 / slowWindowMs < minBytesPerSecond) {
                     wasSlow.set(true)
                     call.cancel()
                     break
@@ -196,16 +214,6 @@ internal class HlsSegmentFetcher(
             }
         }
         try { block() } finally { watchdog.cancel() }
-    }
-
-    private fun retryAfterMillis(value: String?): Long? {
-        if (value == null) return null
-        value.trim().toLongOrNull()?.let { return it.coerceIn(0L, 86_400L) * 1000 }
-        return runCatching {
-            val parser = SimpleDateFormat("EEE, dd MMM yyyy HH:mm:ss zzz", Locale.US)
-            parser.timeZone = TimeZone.getTimeZone("GMT")
-            (parser.parse(value)!!.time - System.currentTimeMillis()).coerceIn(0L, 86_400_000L)
-        }.getOrNull()
     }
 
     private fun File.outputStream(append: Boolean) = java.io.FileOutputStream(this, append)
